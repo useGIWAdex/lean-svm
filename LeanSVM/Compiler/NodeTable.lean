@@ -133,6 +133,69 @@ theorem lt_size_of_getElem? {t : NodeTable α} {i : Nat} {a : α} (h : t[i]? = s
   rw [size_eq_length]
   exact (List.getElem?_eq_some_iff.mp ((getElem?_eq_toList t i).symm.trans h)).1
 
+/-- Change entry `i`, if there is one. This and `push` copy the list of blocks and one block, not all entries. -/
+def modify (t : NodeTable α) (i : Nat) (f : α → α) : NodeTable α where
+  blocks := t.blocks.modify (i / 64) (·.modify (i % 64) f)
+  full := by
+    have same : ∀ (bs bs' : List (List α)), bs.map List.length = bs'.map List.length →
+        fullBlocks bs = fullBlocks bs' := by
+      intro bs
+      induction bs with
+      | nil =>
+        intro bs' h
+        cases bs' with
+        | nil => rfl
+        | cons => simp at h
+      | cons b rest ih =>
+        intro bs' h
+        cases bs' with
+        | nil => simp at h
+        | cons b' rest' =>
+          simp only [List.map_cons, List.cons.injEq] at h
+          cases rest with
+          | nil =>
+            cases rest' with
+            | nil => simp only [fullBlocks, h.1]
+            | cons => simp at h
+          | cons c cs =>
+            cases rest' with
+            | nil => simp at h
+            | cons c' cs' => simp only [fullBlocks, h.1, ih (c' :: cs') h.2]
+    refine (same _ _ ?_).trans t.full
+    apply List.ext_getElem?
+    intro k
+    simp only [List.getElem?_map, List.getElem?_modify]
+    cases t.blocks[k]? with
+    | none => rfl
+    | some b => by_cases hk : i / 64 = k <;> simp [hk]
+
+private def pushBlocks (a : α) : List (List α) → List (List α)
+  | [] => [[a]]
+  | [b] => if b.length < 64 then [b ++ [a]] else [b, [a]]
+  | b :: c :: rest => b :: pushBlocks a (c :: rest)
+
+private theorem pushBlocks_full (a : α) : ∀ (bs : List (List α)), fullBlocks bs = true →
+    fullBlocks (pushBlocks a bs) = true
+  | [], _ => rfl
+  | [b], h => by
+    simp only [fullBlocks, decide_eq_true_eq] at h
+    unfold pushBlocks
+    split
+    · simp only [fullBlocks, List.length_append, List.length_singleton, decide_eq_true_eq]
+      omega
+    · simp only [fullBlocks, List.length_singleton, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]
+      omega
+  | b :: c :: rest, h => by
+    simp only [fullBlocks, Bool.and_eq_true] at h
+    have ih := pushBlocks_full a (c :: rest) h.2
+    unfold pushBlocks
+    cases hg : pushBlocks a (c :: rest) with
+    | nil => simp only [fullBlocks, decide_eq_true_eq]; exact Nat.le_of_eq (eq_of_beq h.1)
+    | cons d ds => rw [hg] at ih; simp only [fullBlocks, Bool.and_eq_true]; exact ⟨h.1, ih⟩
+
+/-- Add an entry at the end. -/
+def push (t : NodeTable α) (a : α) : NodeTable α := ⟨pushBlocks a t.blocks, pushBlocks_full a t.blocks t.full⟩
+
 def all (t : NodeTable α) (p : α → Bool) : Bool := t.toList.all p
 
 end NodeTable

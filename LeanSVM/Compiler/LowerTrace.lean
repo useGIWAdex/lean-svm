@@ -371,7 +371,7 @@ private def memoTreeInsert (tree : MemoTree) (key : ReplayKey) (id : Nat) : Memo
   NatTrie.setAux 20 tree k (memoInsert bucket key id)
 
 structure ReplayState where
-  nodes : Array LowerNode := #[]
+  nodes : NodeTable LowerNode := .ofArray #[]
   memo : IndexedMemo := []
   memoTree : MemoTree := .leaf
   helpers : Array HelperBinding := #[]
@@ -617,7 +617,7 @@ def node (code : MonoCode) (loc : IRLoc) (vars : VarMap) (rule : LowerRule)
     (reuse : Option Nat := none) : ReplayM Nat := fun st =>
   let id := reuse.getD st.nodes.size
   let n : LowerNode := ⟨id, code, loc, vars, jpMap, depth, rule, [], kont⟩
-  let nodes := if reuse.isSome then st.nodes.set! id n else st.nodes.push n
+  let nodes := if reuse.isSome then st.nodes.modify id (fun _ => n) else st.nodes.push n
   .ok id { st with nodes, progress := st.progress + 1 }
 
 def link (id : Nat) (succs : List Nat) : ReplayM Unit :=
@@ -662,7 +662,7 @@ private def inlineCaptures (source : MonoProgram) (p : Program) (probe : LowerNo
   let cache := LowerInline.mkSavedToCache ctx probe resume
   let saved := vars.filter (fun q => q.1 != dst && cache.check q.2)
   let resume := { resume with varMap := resume.varMap.filter (fun q => q.1 == dst) ++ saved }
-  modify fun st => { st with nodes := st.nodes.set! id resume }
+  modify fun st => { st with nodes := st.nodes.modify id fun _ => resume }
   return resume
 
 /-- Trivial tail destinations are finite even when their dynamic call stack is unbounded. -/
@@ -684,9 +684,9 @@ private def recursiveDests (d : MonoDecl) : List MonoVar :=
 
 /-- Expand finite loop-unwind alternatives after replay. A helper return lists only the loop-unwind
     alternatives: the saved hardware frame selects the other successor dynamically (`LowerNode.anyNode`). -/
-private def finish (st : ReplayState) : ReplayState := Id.run do
-  let mut nodes := st.nodes
-  for n in st.nodes do
+private def finish (st : ReplayState) : Array LowerNode := Id.run do
+  let mut nodes := st.nodes.toList.toArray
+  for n in st.nodes.toList do
     if let .loop _ ds := n.kont then
       if let .ret v := n.srcCode then
         if let some rep := n.varMap.lookup? v then
@@ -696,8 +696,8 @@ private def finish (st : ReplayState) : ReplayState := Id.run do
           for d in ds do
             nodes := nodes.push
               { n with id := nodes.size, srcCode := .ret d, varMap := [(d, rep)], jpMap := [], succs := succs }
-  return { st with nodes := nodes.map fun n =>
-    if n.anyNode && n.kont matches .direct _ then { n with succs := [] } else n }
+  return nodes.map fun n =>
+    if n.anyNode && n.kont matches .direct _ then { n with succs := [] } else n
 
 /-- Every exit returns two result words, and the statement before it sets the tag to 0 or 1. -/
 private def taggedHelper (hf : Func) : Bool :=
@@ -710,7 +710,7 @@ private def taggedHelper (hf : Func) : Bool :=
 
 /-- Replay may propose a scalarized success only when every exposed helper return is successful.
     The independent return checker still checks each constructor against its source node. -/
-private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Option Bool :=
+private def scalarizedOkHelper (nodes : NodeTable LowerNode) (label : String) : Option Bool :=
   let returns := nodes.toList.filter fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
@@ -729,7 +729,7 @@ private def scalarizedOkHelper (nodes : Array LowerNode) (label : String) : Opti
       | _ => false) then some boolMode else none
 
 /-- True when every exposed helper return is an erased-unit `Step.ok () s` constructor. -/
-private def scalarizedOkErasedHelper (nodes : Array LowerNode) (label : String) : Bool :=
+private def scalarizedOkErasedHelper (nodes : NodeTable LowerNode) (label : String) : Bool :=
   let returns := nodes.toList.filter fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
@@ -739,7 +739,7 @@ private def scalarizedOkErasedHelper (nodes : Array LowerNode) (label : String) 
     | _ => false
 
 /-- True when every exposed helper return is a zero-field unit-ctor `Step.ok () s` constructor. -/
-private def scalarizedOkUnitHelper (nodes : Array LowerNode) (label : String) : Bool :=
+private def scalarizedOkUnitHelper (nodes : NodeTable LowerNode) (label : String) : Bool :=
   let returns := nodes.toList.filter fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
@@ -750,7 +750,7 @@ private def scalarizedOkUnitHelper (nodes : Array LowerNode) (label : String) : 
 
 /-- Select the unit-success payload representation across all ok returns of a unit fallible helper:
     `.unitAny` if mixed or already `.unitAny`, `.ctorTag 0 []` if all unit-ctor, `.erased` otherwise. -/
-private def unitFallibleOkPayload (nodes : Array LowerNode) (label : String) : VarRep :=
+private def unitFallibleOkPayload (nodes : NodeTable LowerNode) (label : String) : VarRep :=
   let pays := nodes.toList.filterMap fun n =>
     if n.irLoc.helperLabel? == some label && n.kont.site.isNone then
       match n.srcCode with
@@ -765,7 +765,7 @@ private def unitFallibleOkPayload (nodes : Array LowerNode) (label : String) : V
   else .erased
 
 /-- True when every exposed helper return is an erased or zero-field unit `Step.ok () s`. -/
-private def scalarizedOkUnitAnyHelper (nodes : Array LowerNode) (label : String) : Bool :=
+private def scalarizedOkUnitAnyHelper (nodes : NodeTable LowerNode) (label : String) : Bool :=
   let returns := nodes.toList.filter fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret _ => true
@@ -777,21 +777,21 @@ private def scalarizedOkUnitAnyHelper (nodes : Array LowerNode) (label : String)
     | _ => false
 
 /-- True when any exposed helper return is a zero-field unit-ctor `Step.ok () s` constructor. -/
-private def hasAnyUnitCtorOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
+private def hasAnyUnitCtorOkReturn (nodes : NodeTable LowerNode) (label : String) : Bool :=
   nodes.toList.any fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some (.ctorTag 0 [])
     | _ => false
 
 /-- True when any exposed helper return is an erased-payload `Step.ok () s` constructor. -/
-private def hasAnyErasedOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
+private def hasAnyErasedOkReturn (nodes : NodeTable LowerNode) (label : String) : Bool :=
   nodes.toList.any fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .erased
     | _ => false
 
 /-- True when any exposed helper return is a `unitAny`-payload `Step.ok () s` constructor. -/
-private def hasAnyUnitAnyOkReturn (nodes : Array LowerNode) (label : String) : Bool :=
+private def hasAnyUnitAnyOkReturn (nodes : NodeTable LowerNode) (label : String) : Bool :=
   nodes.toList.any fun n =>
     n.irLoc.helperLabel? == some label && n.kont.site.isNone && match n.srcCode with
     | .ret v => n.varMap.lookup? v >>= LowerHelpers.okPayload? == some .unitAny
@@ -1629,7 +1629,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
                       okNode with
                       varMap := (dst, .ctorTag 0 [pay, .erased]) :: saved
                     }
-                    modify fun st => { st with nodes := st.nodes.set! oi okNode' }
+                    modify fun st => { st with nodes := st.nodes.modify oi fun _ => okNode' }
           for ri in resumes do
             let rn ← requireSome "missing replay ABI resume" (← get).nodes[ri]?
             let _ ← recur body rn.irLoc rn.varMap jpMap kont depth (some ri)
@@ -1781,7 +1781,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
                 LowerABIEndToEnd.jpMapSavedTo ctx' probe resume wantedJps then wantedJps else []
             let resume := if resumeJps.isEmpty then resume else { resume with jpMap := resumeJps }
             if !resumeJps.isEmpty then
-              modify fun st => { st with nodes := st.nodes.set! resumeId resume }
+              modify fun st => { st with nodes := st.nodes.modify resumeId fun _ => resume }
             let _ ← (if resumeJps.isEmpty then
                 withFreshJpScope (recur body resume.irLoc resume.varMap []
                   kont depth (some resumeId))
@@ -1826,7 +1826,7 @@ private def replayUserApp (source : MonoProgram) (p : Program)
         LowerABIEndToEnd.jpMapSavedTo ctx' probe resume wantedJps then wantedJps else []
     let resume := if resumeJps.isEmpty then resume else { resume with jpMap := resumeJps }
     if !resumeJps.isEmpty then
-      modify fun st => { st with nodes := st.nodes.set! resumeId resume }
+      modify fun st => { st with nodes := st.nodes.modify resumeId fun _ => resume }
     let _ ← (if resumeJps.isEmpty then
         withFreshJpScope (recur body resume.irLoc resume.varMap []
           kont depth (some resumeId))
@@ -1897,7 +1897,7 @@ def replay (source : MonoProgram) (p : Program) :
     if let some (_, id) := stateMemoLookup (← get) key then
       if let some slot := reuse then
         let hit ← requireSome "missing replay memo node" (← get).nodes[id]?
-        modify fun st => { st with nodes := st.nodes.set! slot { hit with id := slot } }
+        modify fun st => { st with nodes := st.nodes.modify slot fun _ => { hit with id := slot } }
         return slot
       return id
     let fuel + 1 := fuel | throw "replay fuel exhausted"
@@ -2485,27 +2485,46 @@ private def atomBits (as : List MonoAtom) : Nat :=
     | .var v => some v
     | _ => none)
 
-/-- All variables that `code` reads and all that it binds, anywhere in it. -/
-private partial def codeBits : MonoCode → Nat × Nat
-  | .letBind v r body =>
-    let (used, bound) := codeBits body
-    let here := match r with
-      | .atom a => atomBits [a]
-      | .ctor _ as | .app _ as | .externCall _ as => atomBits as
-      | .proj _ v => varBits [v]
-    (here ||| used, bound ||| (1 <<< v))
-  | .jp _ params jpBody body =>
-    let (used, bound) := codeBits jpBody
-    let (used', bound') := codeBits body
-    (used ||| used', bound ||| bound' ||| varBits params)
-  | .jmp _ as => (atomBits as, 0)
-  | .cases s alts default? =>
-    let fallback := (default?.map codeBits).getD (0, 0)
-    alts.foldl (fun (used, bound) alt =>
-      let (used', bound') := codeBits alt.2.2
-      (used ||| used', bound ||| bound' ||| varBits alt.2.1)) (fallback.1 ||| varBits [s], fallback.2)
-  | .ret v => (varBits [v], 0)
-  | .unreach => (0, 0)
+/-- All variables that `code` reads and all that it binds, anywhere in it. `known` has the answer for some pieces of
+    code already. -/
+private partial def codeBits (known : List (MonoCode × Nat × Nat)) (code : MonoCode) : Nat × Nat :=
+  match known.find? fun q => decide (q.1 = code) with
+  | some q => q.2
+  | none =>
+    match code with
+    | .letBind v r body =>
+      let (used, bound) := codeBits known body
+      let here := match r with
+        | .atom a => atomBits [a]
+        | .ctor _ as | .app _ as | .externCall _ as => atomBits as
+        | .proj _ v => varBits [v]
+      (here ||| used, bound ||| (1 <<< v))
+    | .jp _ params jpBody body =>
+      let (used, bound) := codeBits known jpBody
+      let (used', bound') := codeBits known body
+      (used ||| used', bound ||| bound' ||| varBits params)
+    | .jmp _ as => (atomBits as, 0)
+    | .cases s alts default? =>
+      let fallback := (default?.map (codeBits known)).getD (0, 0)
+      alts.foldl (fun (used, bound) alt =>
+        let (used', bound') := codeBits known alt.2.2
+        (used ||| used', bound ||| bound' ||| varBits alt.2.1)) (fallback.1 ||| varBits [s], fallback.2)
+    | .ret v => (varBits [v], 0)
+    | .unreach => (0, 0)
+
+/-- `codeBits` of every node. The code of a node is mostly one step in front of the code of the nodes after it, which
+    have larger ids, so this goes from the last node down and takes their answers. -/
+private def nodeBits (nodes : Array LowerNode) (next : Array (List Nat)) : Array (Nat × Nat) := Id.run do
+  let mut bits : Array (Nat × Nat) := Array.replicate nodes.size (0, 0)
+  for i in (List.range nodes.size).reverse do
+    if let some n := nodes[i]? then
+      let joins := match n.srcCode with
+        | .jp j _ _ _ => n.succs.filterMap fun c => nodes[c]?.bind (·.jpMap.lookup j)
+        | _ => []
+      let known := ((next[i]?.getD [] ++ joins).filter (· > i)).filterMap fun t =>
+        nodes[t]?.map fun later => (later.srcCode, bits[t]!)
+      bits := bits.set! i (codeBits known n.srcCode)
+  return bits
 
 /-- Keep in each node's variable map only what a check can read. The maps otherwise hold every
 variable ever bound, and the node checks compare them, which costs the kernel the square of their
@@ -2528,7 +2547,7 @@ private def pruneVarMaps (source : MonoProgram) (root : Nat) (helpers : Array He
   let next := nodes.map fun n =>
     n.succs ++ n.succs.flatMap fun s => ((nodes[s]?.bind (·.kont.site)).map (·.1)).toList
   let keys := nodes.map fun n => varBits (n.varMap.map (·.1))
-  let bits := nodes.map fun n => codeBits n.srcCode
+  let bits := nodeBits nodes next
   let mut need : Array Nat := bits.map (·.1)
   for h : i in [0:nodes.size] do
     let n := nodes[i]
@@ -2585,7 +2604,7 @@ def emitRawWith (rf : LowerRegFacts.RegFactsCert) (nf : LowerNarrowMask.NarrowFa
       | .error msg => .error msg
       | .ok (root, st) =>
         let cert : LowerCert :=
-          { nodes := pruneVarMaps m root st.helpers (finish st).nodes
+          { nodes := pruneVarMaps m root st.helpers (finish st)
             entry := root
             helpers := st.helpers }
         let ctx : LowerCtx := ⟨m, ro, p, cert⟩
@@ -2617,7 +2636,7 @@ def emitRaw (entry : Lean.Name) (p : Program) (m : MonoProgram)
       | .error msg => .error msg
       | .ok (root, st) =>
         let cert : LowerCert :=
-          { nodes := pruneVarMaps m root st.helpers (finish st).nodes
+          { nodes := pruneVarMaps m root st.helpers (finish st)
             entry := root
             helpers := st.helpers }
         let ctx : LowerCtx := ⟨m, ro, p, cert⟩
