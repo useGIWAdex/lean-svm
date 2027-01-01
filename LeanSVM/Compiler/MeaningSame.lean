@@ -2309,19 +2309,30 @@ partial def sameWritten? (values : Std.HashMap Expr (Expr × Expr)) (a b : Expr)
     t.isAppOfArity ``ite 5 && (t.getArg! 0).isConstOf ``UInt64 && !t.hasLooseBVars && (other.find? (· == t)).isNone
   let some t := test a b <|> test b a | return none
   let tests + 1 := tests | return none
-  let #[_, c, inst, yes, no] := t.getAppArgs | return none
+  let #[_, c, inst, _, _] := t.getAppArgs | return none
   let arm (positive : Bool) : MetaM (Option Expr) :=
     withLocalDeclD `hc (if positive then c else mkNot c) fun h => do
-      let side := if positive then yes else no
       -- A word that the condition says is a number is that number there.
       let mut values := values
       if positive then
         if let some (_, x, k) := c.eq? then
           if x.isFVar && k.isAppOf ``OfNat.ofNat && !values.contains x then
             values := values.insert x (k, ← mkEqSymm h)
-      let some p ← sameWritten? values (put t side a) (put t side b) names tests | return none
-      let is ← mkAppOptM (if positive then ``if_pos else ``if_neg) #[c, inst, h, mkConst ``UInt64, yes, no]
-      let p ← mkAppOptM ``Eq.subst #[none, some (← atPlace t), some side, some t, some (← mkEqSymm is), some p]
+      -- Every `if` on this condition, not only `t`: one test decides them all.
+      let sameTest (s : Expr) :=
+        s.isAppOfArity ``ite 5 && (s.getArg! 0).isConstOf ``UInt64 && s.getArg! 1 == c && !s.hasLooseBVars
+      let rec decided (k : Nat) (a b : Expr) : MetaM (Option Expr) := do
+        let some t := a.find? sameTest <|> b.find? sameTest | sameWritten? values a b names tests
+        -- An `if` that a side has under the same one: not many of them.
+        let k + 1 := k | return none
+        let #[_, _, inst, yes, no] := t.getAppArgs | return none
+        let side := if positive then yes else no
+        let some p ← decided k (put t side a) (put t side b) | return none
+        let is ← mkAppOptM (if positive then ``if_pos else ``if_neg) #[c, inst, h, mkConst ``UInt64, yes, no]
+        let motive ← withLocalDeclD `z (mkConst ``UInt64) fun z => do
+          mkLambdaFVars #[z] (← mkEq (put t z a) (put t z b))
+        return some (← mkAppOptM ``Eq.subst #[none, some motive, some side, some t, some (← mkEqSymm is), some p])
+      let some p ← decided 4 a b | return none
       return some (← mkLambdaFVars #[h] p)
   let some p ← arm true | return none
   let some q ← arm false | return none
@@ -3505,6 +3516,86 @@ def decidedArm (proved : Std.HashMap Expr Expr) (t h : Expr) : MetaM (Expr × Ex
     taken := true
   if taken then return (← mkEq value x, h) else return (t, h)
 
+/-- The two words that the condition `c` compares. -/
+def compared? (c : Expr) : Option (Expr × Expr) :=
+  if c.isAppOfArity ``LE.le 4 || c.isAppOfArity ``LT.lt 4 || c.isAppOfArity ``Eq 3 then
+    some (c.appFn!.appArg!, c.appArg!)
+  else none
+
+/-- The conditions of the `if`s in `e` that are about words of all jumps only. -/
+def askedIn (common : FVarId → Bool) (e : Expr) : Array Expr := Id.run do
+  let mut out := #[]
+  let mut todo := #[e]
+  let mut seen : Std.HashSet Expr := {}
+  while true do
+    let some e := todo.back? | break
+    todo := todo.pop
+    if seen.contains e then continue
+    seen := seen.insert e
+    if e.isAppOfArity ``ite 5 then
+      let c := e.getArg! 1
+      if (compared? c).isSome && !c.hasExprMVar && !c.hasLooseBVars && !mentions (!common ·) c && !out.contains c then
+        out := out.push c
+    todo := todo ++ match e with
+      | .app .. => e.getAppArgs
+      | .lam _ _ b _ | .mdata _ b | .proj _ _ b => #[b]
+      | .letE _ _ v b _ => #[v, b]
+      | _ => #[]
+  return out
+
+/-- What the jump knows of the conditions `asked` in other words: a fact of the same relation with one side as it is
+asked, and the other side the same word once the names are written out, as `a + b` under one name. Each with the proof.
+`answers` keeps what was found for two words, and what was not, by the two and the equations of all names that they
+are made of: jumps can name one variable differently. Nothing is caught in the comparison, so a stopped one is not
+kept. -/
+def restated (asked : Array Expr) (answers : IO.Ref (Std.HashMap (Expr × Expr × Array Expr) (Option Expr)))
+    (facts : Array (Expr × Expr × Name)) : MetaM (Array (Expr × Expr × Name)) := do
+  let mut values : Std.HashMap Expr (Expr × Expr) := {}
+  for d in ← getLCtx do
+    unless d.userName.eraseMacroScopes == valueName do continue
+    let some (_, v, x) := (← instantiateMVars d.type).eq? | continue
+    if x.isFVar then values := values.insert x (v, d.toExpr)
+  let mut out := #[]
+  for c in asked do
+    let some (u, w) := compared? c | continue
+    -- Only orders: an equality in the conditions of a source is mostly a test of a truth value, and one said in other
+    -- words made a join (Core, source21) take five times as long.
+    if c.isAppOfArity ``Eq 3 then continue
+    if facts.any fun (t, _, _) => t == c || t.not? == some c then continue
+    for (t, h, n) in facts do
+      if n == valueName || n == impliedName then continue
+      let (t', denied) := match t.not? with | some t' => (t', true) | none => (t, false)
+      let some (u', w') := compared? t' | continue
+      unless t'.getAppFn == c.getAppFn && ((u == u') != (w == w')) do continue
+      -- `a` is asked, `b` known.
+      let (a, b) := if u == u' then (w, w') else (u, u')
+      unless (← inferType a).isConstOf ``UInt64 do continue
+      let equations := Id.run do
+        let mut out := #[]
+        let mut seen : FVarIdHashSet := {}
+        let mut todo := (collectFVars (collectFVars {} a) b).fvarIds
+        while !todo.isEmpty do
+          let x := todo.back!
+          todo := todo.pop
+          if seen.contains x then continue
+          seen := seen.insert x
+          if let some (value, is) := values[mkFVar x]? then
+            out := out.push is
+            todo := todo ++ (collectFVars {} value).fvarIds
+        return out
+      let answer ← match (← answers.get)[(a, b, equations)]? with
+        | some answer => pure answer
+        | none => sameWritten? values a b 12 2
+      answers.modify (·.insert (a, b, equations) answer)
+      let some eq := answer | continue
+      let motive ← withLocalDeclD `z (mkConst ``UInt64) fun z => do
+        let now := mkApp2 t'.appFn!.appFn! (if u == u' then u else z) (if u == u' then z else w)
+        mkLambdaFVars #[z] (if denied then mkNot now else now)
+      let h' ← mkAppOptM ``Eq.subst #[none, some motive, some b, some a, some (← mkEqSymm eq), some h]
+      out := out.push (if denied then mkNot c else c, h', n)
+      break
+  return out
+
 /-- States what the jumps `goals` have in common and proves them with it. What all of them know is assumed:
 the source may still have an `if` on it. Returns the statement, or nothing if it can hardly hold because a
 value that differs is only in the source, or the source has used what is known about it. `sources` are the sources as
@@ -3522,6 +3613,10 @@ def merge? (env : Env) (goals : Array MVarId) (sources : Array Expr) : MetaM (Op
     let (body, vars) ← computed body vars.vars
     let mut body := body
     let mut vars := vars
+    -- The jumps' sources, where the values are written out; `body` still has a variable for what differs.
+    let asked := sources.foldl (init := #[]) fun out source =>
+      (askedIn common source).foldl (fun out c => if out.contains c then out else out.push c) out
+    let answers ← IO.mkRef {}
     let known ← goals.zip ctxs |>.zip types |>.mapM fun ((g, ctx), type) => g.withContext do
       let mut out := #[]
       -- What is known about a variable that ends here is known about the value that it stands for.
@@ -3567,7 +3662,8 @@ def merge? (env : Env) (goals : Array MVarId) (sources : Array Expr) : MetaM (Op
         let r ← replaceBy (truths.filter fun (x, _, _) => !(n == valueName && t.eq?.any (·.2.2 == x))) t
         if r.expr == t then return none
         return some (r.expr, ← mkExpectedTypeHint (← mkEqMP (← r.getProof) h) r.expr, n)
-      return facts ++ more ++ plain
+      let all := facts ++ more ++ plain
+      return all ++ (← restated asked answers all)
     let paths ← Paths.of common known (List.range goals.size).toArray
     -- What only the source has, as an `if` on the condition that the compiled code will test once more.
     let mut chosen : Array (Array Expr × Expr × Expr × Array Expr) := #[]

@@ -3219,14 +3219,31 @@ theorem checkForwardMaskStep_sound {σ : Type} (sys : IRSyscallSem σ) (hMemset 
     exact h
 
 
+/-- Where each register's first alias fact points. -/
+private def aliasLinks (facts : List SymFact) : Std.HashMap VReg VReg :=
+  facts.foldl (init := {}) fun links fact =>
+    match fact with
+    | .isAlias r src => links.insertIfNew r src
+    | _ => links
+
+/-- `resolveFactAlias` with the links looked up, not searched in the list of facts at every hop. -/
+private def followLinks (links : Std.HashMap VReg VReg) : Nat → VReg → VReg
+  | 0, r => r
+  | n + 1, r =>
+    match links[r]? with
+    | some src => followLinks links n src
+    | none => r
+
 /-- Point an alias whose chain is too long at its origin. The validator follows at most 16 alias links
     (`factsEq`), and a value gets one link at every join point it is handed through. A short chain stays as it
     is: a join keeps a fact only if both edges know the register that it names. -/
 private def rootAliases (facts : List SymFact) : List SymFact :=
+  let links := aliasLinks facts
+  let size := facts.length
   facts.map fun
     | .isAlias r src =>
-      let root := resolveFactAlias facts facts.length src
-      .isAlias r (if resolveFactAlias facts 15 src == root then src else root)
+      let root := followLinks links size src
+      .isAlias r (if followLinks links 15 src == root then src else root)
     | fact => fact
 
 /-- Untrusted certificate producer for `checkForwardMaskStep`: computes BFS reachability from
@@ -3379,6 +3396,8 @@ def computeForwardFactCert (f f' : Func) :
       return acc
     pruneForTarget tb.id (paramFacts ++ kept)
   let joinFacts (widen : Bool) (cur edge : List SymFact) : List SymFact :=
+    let links := aliasLinks edge
+    let sameReg (a b : VReg) : Bool := a == b || followLinks links 16 a == followLinks links 16 b
     cur.filterMap fun fact =>
       match fact with
       | .inRange r rng =>
@@ -3402,10 +3421,10 @@ def computeForwardFactCert (f f' : Func) :
         | some v2 => if v == v2 then some (.isConst r v) else none
         | none => none
       | .isAlias r src =>
-        if factsEq edge r src then some (.isAlias r src) else none
+        if sameReg r src then some (.isAlias r src) else none
       | .isAddOff r b o =>
         match factsAddOff? edge r with
-        | some (b2, o2) => if factsEq edge b b2 && signExt32 o == signExt32 o2 then some (.isAddOff r b o) else none
+        | some (b2, o2) => if sameReg b b2 && signExt32 o == signExt32 o2 then some (.isAddOff r b o) else none
         | none => none
       | .isStackOff r o =>
         match factsStackOff? edge r with
@@ -3414,7 +3433,7 @@ def computeForwardFactCert (f f' : Func) :
       | .isCmp r op l rhs =>
         match factsCmp? edge r with
         | some (op2, l2, r2) =>
-          if decide (op = op2) && factsEq edge l l2 && factsEq edge rhs r2 then some (.isCmp r op l rhs) else none
+          if decide (op = op2) && sameReg l l2 && sameReg rhs r2 then some (.isCmp r op l rhs) else none
         | none => none
   -- Phase 1: exact `VRange.join` RPO dirty-bit fixpoint (preserves exact DAG-joined ranges).
   -- In RPO order, a DAG converges in a single pass, while loops re-run only dirty loop blocks.
@@ -3503,7 +3522,13 @@ def computeForwardFactCert (f f' : Func) :
       unless needed.contains r do
         needed := needed.insert r
         todo := todo ++ (refs.getD r {}).toArray
-    factMap := (bid, (((inMap.getD bid none).getD []).filter (needed.contains <| subject ·)).eraseDups) :: factMap
+    let mut seen : Std.HashSet SymFact := {}
+    let mut facts : Array SymFact := #[]
+    for fact in (inMap.getD bid none).getD [] do
+      if needed.contains (subject fact) && !seen.contains fact then
+        seen := seen.insert fact
+        facts := facts.push fact
+    factMap := (bid, facts.toList) :: factMap
   return (factMap, reach)
 
 /-- Untrusted producer of a `ForwardMaskCert` from the per-block facts and the reached blocks. -/
