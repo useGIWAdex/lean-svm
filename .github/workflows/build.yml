@@ -1,0 +1,45 @@
+name: build
+on:
+  push:
+    branches: [build-two-addresses, build-two-programs]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Room and swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2; df -h /; free -g
+      - name: Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: .lake
+          key: svm-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: svm-
+      - name: Full build
+        run: |
+          set +e
+          timeout 280m lake build > build.log 2>&1; r=$?
+          grep -vE "^(✔|ℹ) " build.log | tail -n 200; exit $r
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .lake
+          key: svm-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Tests
+        if: always()
+        run: |
+          set +e
+          timeout 120m lake build Tests > tests.log 2>&1; r=$?
+          grep -vE "^(✔|ℹ) " tests.log | tail -n 200; exit $r
+      - name: Kernel proofs of the compiled programs
+        if: always()
+        run: timeout 120m bash scripts/check-certify-kernel.sh 2>&1 | tail -n 60
+      - name: Documents
+        if: always()
+        run: python3 scripts/check_docs.py && python3 scripts/check_reach.py && python3 scripts/check_tactics.py
