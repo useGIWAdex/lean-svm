@@ -1,0 +1,9 @@
+LeanSVM.Svm.CheckerSurfaceTest
+LeanSVM.Verify.DslSplForwardBridge
+LeanSVM.Verify.DslSplForwardCore
+LeanSVM.Verify.DslSplForwardSigned
+LeanSVM.Verify.DslSplForwardV1
+LeanSVM.Verify.DslSplSelfAuthCall
+LeanSVM.Verify.DslCpiRecord
+LeanSVM.Verify.DslSplForwardCall
+LeanSVM.Verify.TransactionTransfer
