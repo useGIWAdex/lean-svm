@@ -1,0 +1,10 @@
+LeanSVM.Verify.ArgumentsMacro
+LeanSVM.Verify.PromiseSyntax
+LeanSVM.Verify.ArgumentsTest
+Examples.BurnTally
+Examples.MatcherTrade
+Examples.VaultWithdraw
+LeanSVM.Svm.CheckerPromiseTest
+LeanSVM.Svm.CheckerCreateTest
+LeanSVM.Verify.HandlerMeetsCreateTest
+LeanSVM.Verify.DslAccountsMacroTest

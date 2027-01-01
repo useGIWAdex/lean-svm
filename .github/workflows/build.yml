@@ -1,0 +1,55 @@
+name: build
+on:
+  push:
+    branches: [build-argument-readers]
+concurrency:
+  group: build-argument-readers
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Room and swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 20G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2; df -h /; free -g
+          cat > /tmp/lb <<'X'
+          #!/bin/bash
+          # lb <threads> <log> <targets>: a build that may use 13 GB and then swap, so it cannot take the machine down
+          t=$1 l=$2; shift 2
+          sudo systemd-run --quiet --scope -p MemoryMax=13G --uid=$(id -u) --gid=$(id -g) env PATH="$PATH" HOME="$HOME" LEAN_NUM_THREADS=$t lake build "$@" > $l 2>&1; r=$?
+          grep -vE "^(✔|ℹ) " $l | tail -n 200; df -h / | tail -1; exit $r
+          X
+          chmod +x /tmp/lb
+      - name: Lean
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v4
+        with:
+          path: .lake
+          key: svm2-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: svm2-${{ github.ref_name }}-
+      - name: Changed files and the files that import them
+        run: /tmp/lb 3 changed.log $(cat build-modules.txt)
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .lake
+          key: svm2-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Documents
+        if: always()
+        run: python3 scripts/check_docs.py && python3 scripts/check_reach.py && python3 scripts/check_tactics.py
+      - name: Library build
+        if: always()
+        run: /tmp/lb 3 lib.log LeanSVM lean-svm Examples
+      - name: Tests build
+        if: always()
+        run: /tmp/lb 2 tests.log Tests
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: .lake
+          key: svm2-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}-full
