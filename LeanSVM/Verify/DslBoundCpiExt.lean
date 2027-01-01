@@ -21,24 +21,64 @@ open LeanSVM.Verify.CpiInvokeAuto LeanSVM.Verify.AccountFrameAuto LeanSVM.Verify
 open LeanSVM.Verify.DslCpiBind LeanSVM.Verify.VerifiedHandler LeanSVM.Verify.VerifiedCpiHandler
 open LeanSVM.Verify.MathSpecs
 
+/-! ### The stack sizes of a call (`lean-svm#245`) -/
+
+/-- The stack bytes of a call's instruction data, and of its instruction header, metas and infos without the accounts
+that it passes on. Each holds what is written into it, whatever the values of the call. -/
+structure CallSizes {ι α β : Type} (data : α → UInt64 → β → IxBytes) (entries : α → UInt64 → β → BoundEntries ι) where
+  dataBytes : Nat
+  tableBytes : Nat
+  dataFits : ∀ a slot b, (data a slot b).byteLen ≤ dataBytes
+  tablesFit : ∀ a slot b, 40 + 72 * (entries a slot b).list.length ≤ tableBytes
+  dataAligned : dataBytes % 8 = 0
+  tablesAligned : tableBytes % 8 = 0
+
+/-- `xs` as far as it is written out: `f` of each element, added up. -/
+private partial def total (f : Lean.Expr → Lean.MetaM Nat) (xs : Lean.Expr) : Lean.MetaM (Option Nat) := do
+  let xs ← Lean.Meta.whnf xs
+  if xs.isAppOfArity ``List.nil 1 then return some 0
+  unless xs.isAppOfArity ``List.cons 3 do return none
+  let some rest ← total f xs.appArg! | return none
+  return some ((← f xs.appFn!.appArg!) + rest)
+
+/-- The `CallSizes` of a declared call, from the number of its accounts and the length of its data. Neither buffer is
+empty: the certificate asks that the address of a buffer lies inside it. -/
+elab "call_sizes" : tactic => Lean.Elab.Tactic.withMainContext do
+  let type ← Lean.instantiateMVars (← Lean.Elab.Tactic.getMainTarget)
+  let #[_, _, _, data, entries] := type.getAppArgs | throwError "call_sizes: not a `CallSizes`:{Lean.indentExpr type}"
+  let args ← Lean.Meta.forallMetaTelescope (← Lean.Meta.inferType data)
+  let atoms ← Lean.Meta.mkAppM ``IxBytes.atoms #[(Lean.mkAppN data args.1).headBeta]
+  let accounts ← Lean.Meta.mkAppM ``BoundEntries.list #[(Lean.mkAppN entries args.1).headBeta]
+  let some bytes ← total (fun atom => do
+      let len ← Lean.Meta.whnf (← Lean.Meta.mkAppM ``IxAtom.byteLen #[atom])
+      let some n := len.rawNatLit? | throwError "call_sizes: no length:{Lean.indentExpr atom}"
+      return n) atoms
+    | throwError "the length of the data depends on the values of the call; give `sizes`:{Lean.indentExpr data}"
+  let some count ← total (fun _ => return 1) accounts
+    | throwError "the number of accounts depends on the values of the call; give `sizes`:{Lean.indentExpr entries}"
+  let data := Lean.quote ((max bytes 1 + 7) / 8 * 8)
+  let tables := Lean.quote (40 + 72 * max count 1)
+  Lean.Elab.Tactic.evalTactic (← `(tactic| exact
+    ⟨$data, $tables, fun _ _ _ => Nat.le_of_ble_eq_true rfl, fun _ _ _ => Nat.le_of_ble_eq_true rfl, rfl, rfl⟩))
+
 /-! ### Declarative `BoundCpiSpecExt` -/
 
 /-- Extended declarative bound-CPI specification with runtime `TargetKey ι`, declarative
-    `IxBytes`, unified `BoundEntries ι`, and optional `PdaSpecN ι` signer. -/
+    `IxBytes`, unified `BoundEntries ι`, and optional `PdaSpecN ι` signer. The stack sizes follow from `data`,
+    `entries` and `passed`: see `reserve` and `ixReserve`. -/
 structure BoundCpiSpecExt (ι α β : Type) where
   target    : TargetKey ι
   progSlot  : ι
-  reserve   : UInt64
-  ixReserve : UInt64
   data      : α → UInt64 → β → IxBytes
   entries   : α → UInt64 → β → BoundEntries ι
   signer    : α → UInt64 → β → Option (PdaSpecN ι) := fun _ _ _ => none
   err       : UInt64 := Err.incorrectProgramId
   /-- `some max`: after `entries`, the call also gets every account after the handler's declared ones, in order,
   read-only and not as a signer. More than `max` of them fail the instruction, and so does one that repeats an
-  earlier account of the instruction, a declared one too. `max` is at most `maxPassed`, and `reserve` at least
-  `40 + 72 * (number of entries + max)`. -/
+  earlier account of the instruction, a declared one too. `max` is at most `maxPassed`. -/
   passed    : Option Nat := none
+  /-- Computed. Give it only for a call whose number of accounts or length of data depends on its values. -/
+  sizes     : CallSizes data entries := by call_sizes
 
 namespace BoundCpiSpecExt
 
@@ -49,6 +89,56 @@ namespace BoundCpiSpecExt
   | none => 0
   | some max => min max maxPassed
 variable {ι α β : Type}
+
+/-- The bytes of the instruction header, the metas and the infos. The metas of the accounts passed on take
+`16 * max`. Their infos have room for `maxPassed` also where `max` is less: the loop that writes them is bounded by that
+number alone, and the certificate asks that no step of it can leave the buffer (`lean-svm#221`). -/
+@[inline, dsl_unroll] def tableRoom (spec : BoundCpiSpecExt ι α β) : Nat :=
+  match spec.passed with
+  | none => spec.sizes.tableBytes
+  | some max => spec.sizes.tableBytes + 16 * max + 56 * Nat.max max maxPassed
+
+/-- What the call reserves for its tables. -/
+@[inline, dsl_unroll] def reserve (spec : BoundCpiSpecExt ι α β) : UInt64 := UInt64.ofNat spec.tableRoom
+
+/-- What the call reserves for its instruction data. -/
+@[inline, dsl_unroll] def ixReserve (spec : BoundCpiSpecExt ι α β) : UInt64 := UInt64.ofNat spec.sizes.dataBytes
+
+theorem tableRoom_aligned (spec : BoundCpiSpecExt ι α β) : spec.tableRoom % 8 = 0 := by
+  have := spec.sizes.tablesAligned
+  unfold tableRoom
+  split <;> omega
+
+/-- The tables hold the declared accounts and as many more as the call allows. -/
+theorem tables_fit (spec : BoundCpiSpecExt ι α β) (a : α) (slot : UInt64) (b : β) :
+    40 + 72 * (spec.passed.elim 0 id + (spec.entries a slot b).list.length) ≤ spec.tableRoom := by
+  have fit := spec.sizes.tablesFit a slot b
+  unfold tableRoom
+  cases spec.passed with
+  | none => simpa using fit
+  | some max =>
+    have := Nat.le_max_left max maxPassed
+    change 40 + 72 * (max + _) ≤ spec.sizes.tableBytes + 16 * max + 56 * Nat.max max maxPassed
+    change max ≤ Nat.max max maxPassed at this
+    omega
+
+private theorem aligned_ofNat {n : Nat} (aligned : n % 8 = 0) (small : n < 2 ^ 64 - 8) :
+    ((UInt64.ofNat n + 7) &&& 0xfffffffffffffff8) = UInt64.ofNat n := by
+  have value : (UInt64.ofNat n).toNat = n := (UInt64.toNat_ofNat ..).trans (Nat.mod_eq_of_lt (by omega))
+  apply UInt64.toNat_inj.mp
+  rw [align8Mask_toNat, UInt64.toNat_add, value]
+  change (n + 7) % 2 ^ 64 / 8 * 8 = n
+  omega
+
+/-- The sizes are multiples of 8 and hold what is written into them, for every specification. `small` keeps them from
+wrapping around: any bound that fits the stack gives it. -/
+theorem reserves (spec : BoundCpiSpecExt ι α β) (small : spec.sizes.dataBytes + spec.tableRoom < 2 ^ 64 - 8) :
+    ((spec.ixReserve + 7) &&& 0xfffffffffffffff8) = spec.ixReserve ∧
+    ((spec.reserve + 7) &&& 0xfffffffffffffff8) = spec.reserve ∧
+    spec.ixReserve.toNat = spec.sizes.dataBytes ∧ spec.reserve.toNat = spec.tableRoom :=
+  ⟨aligned_ofNat spec.sizes.dataAligned (by omega), aligned_ofNat spec.tableRoom_aligned (by omega),
+    (UInt64.toNat_ofNat ..).trans (Nat.mod_eq_of_lt (by omega)),
+    (UInt64.toNat_ofNat ..).trans (Nat.mod_eq_of_lt (by omega))⟩
 
 @[inline, dsl_unroll] def toAfter (spec : BoundCpiSpecExt ι α β)
     (a : α) (slot : UInt64) (b : β) (p : Query.Cursor ι) : SolanaM Unit :=
@@ -67,19 +157,21 @@ variable {ι α β : Type}
   | some max => invokeBoundPassed spec.target spec.reserve spec.ixReserve (p.slot spec.progSlot)
       (spec.data a slot b) (spec.entries a slot b) (some (.checked signer)) p max spec.err
 
-@[inline, dsl_unroll] def unsigned (target : TargetKey ι) (progSlot : ι) (reserve ixReserve : UInt64)
+@[inline, dsl_unroll] def unsigned (target : TargetKey ι) (progSlot : ι)
     (data : α → UInt64 → β → IxBytes)
     (entries : α → UInt64 → β → BoundEntries ι)
-    (err : UInt64 := Err.incorrectProgramId) : BoundCpiSpecExt ι α β :=
-  { target, progSlot, reserve, ixReserve, data, entries, signer := fun _ _ _ => none, err }
+    (err : UInt64 := Err.incorrectProgramId)
+    (sizes : CallSizes data entries := by call_sizes) : BoundCpiSpecExt ι α β :=
+  { target, progSlot, data, entries, signer := fun _ _ _ => none, err, sizes }
 
-@[inline] def signed (target : TargetKey ι) (progSlot : ι) (reserve ixReserve : UInt64)
+@[inline] def signed (target : TargetKey ι) (progSlot : ι)
     (data : α → UInt64 → β → IxBytes)
     (entries : α → UInt64 → β → BoundEntries ι)
     (signer : α → UInt64 → β → PdaSpecN ι)
-    (err : UInt64 := Err.incorrectProgramId) : BoundCpiSpecExt ι α β :=
-  { target, progSlot, reserve, ixReserve, data, entries,
-    signer := fun a s b => some (signer a s b), err }
+    (err : UInt64 := Err.incorrectProgramId)
+    (sizes : CallSizes data entries := by call_sizes) : BoundCpiSpecExt ι α β :=
+  { target, progSlot, data, entries,
+    signer := fun a s b => some (signer a s b), err, sizes }
 
 end BoundCpiSpecExt
 

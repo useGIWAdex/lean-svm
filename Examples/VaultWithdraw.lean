@@ -40,10 +40,9 @@ def authority : PdaCheck (Fin Withdraw.count) where
   tag     := 0x68747561
   account := Withdraw.authority
 
-/-- Core's instruction 1: pay `owed` to `payee`, signed by the authority. The markets go with it.
-768 bytes of reserve would hold the call, but the compiler does not certify that (lean-svm#221). -/
+/-- Core's instruction 1: pay `owed` to `payee`, signed by the authority. The markets go with it. -/
 def payOut : BoundCpiSpecExt (Fin Withdraw.count) UInt64 Unit :=
-  { BoundCpiSpecExt.unsigned (.const coreProgram) Withdraw.core 1376 16
+  { BoundCpiSpecExt.unsigned (.const coreProgram) Withdraw.core
       (fun owed _ _ => IxBytes.u8 1 (IxBytes.u64 owed IxBytes.nil))
       (fun _ _ _ => BoundEntries.cons Withdraw.authority false true
         (BoundEntries.cons Withdraw.payee true false BoundEntries.nil))
@@ -138,18 +137,7 @@ theorem withdraw_bounded (now : UInt64) : (withdraw now).toUpdateN.Bounded := by
   have long := (Position.account_sat (sats _ (List.Mem.head _))).2.1
   exact ⟨⟨Position.fits_q.owner long, trivial⟩, fun _ _ => ⟨trivial, fun _ _ => Position.fits_q.owed long⟩⟩
 
-theorem payOut_sized : Handler.WellSized payOut := by
-  refine ⟨by decide, fun a slot b => ?_, by decide, fun a slot b => ?_, fun a slot b => ?_,
-    fun max passing a slot b => ?_⟩
-  · change 9 ≤ 16
-    decide
-  · change 40 + 72 * 2 ≤ 1376
-    decide
-  · simp only [payOut, BoundCpiSpecExt.unsigned]
-    decide
-  · cases passing
-    change 40 + 72 * (2 + 8) ≤ 1376
-    decide
+theorem payOut_sized : Handler.WellSized payOut := .of _
 
 /-- The bump a search found is the only one there is. -/
 theorem found_some (found : Option (List UInt8 × UInt8)) (address : List UInt8) :

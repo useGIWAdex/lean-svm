@@ -26,7 +26,7 @@ private def pda : Pubkey := ⟨5734459557553534251, 5184284971611924122, 1398233
 
 /-- The program in slot 4 gets the data byte 7 and the pool's address, as a signer. -/
 def signedPing : BoundCpiSpecExt (Fin 5) UInt64 Unit :=
-  BoundCpiSpecExt.unsigned (.const calleeId) 4 128 8 (fun _ _ _ => IxBytes.u8 7 IxBytes.nil)
+  BoundCpiSpecExt.unsigned (.const calleeId) 4 (fun _ _ _ => IxBytes.u8 7 IxBytes.nil)
     (fun _ _ _ => BoundEntries.cons 1 false true BoundEntries.nil)
 
 /-- What the called program does: it accepts every call to it, and changes nothing. -/
@@ -138,13 +138,7 @@ private def deployment : Deployment :=
   { progId := programId, entrypoint, isOffCurve := fun _ => False, isProgPda := fun _ => False,
     userSigns := fun _ => True, pdaSigns := fun _ => False }
 
-private theorem sized : Handler.WellSized signedPing := by
-  refine ⟨by decide, fun _ _ _ => ?_, by decide, fun _ _ _ => ?_, fun _ _ _ => ?_, fun _ h => nomatch h⟩
-  · change 1 ≤ 8
-    decide
-  all_goals
-    simp only [signedPing, BoundCpiSpecExt.unsigned]
-    decide
+private theorem sized : Handler.WellSized signedPing := .of _
 
 /-- The one spec of the epoch, from facts about the pool's account. -/
 theorem sat_pool (x : Query.Inputs (Fin 5)) (now : UInt64) (writable : x.writable 0 = true)

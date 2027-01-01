@@ -22,7 +22,7 @@ def authority : PdaCheck (Fin 4) where
 
 /-- The number 7 and the amount, to account 3, with the address signing and up to 16 further accounts. -/
 def forward : BoundCpiSpecExt (Fin 4) UInt64 Unit :=
-  { BoundCpiSpecExt.unsigned (.account 3) 3 1376 16
+  { BoundCpiSpecExt.unsigned (.account 3) 3
       (fun amount _ _ => IxBytes.u8 7 (IxBytes.u64 amount IxBytes.nil))
       (fun _ _ _ => BoundEntries.cons 1 false true (BoundEntries.cons 3 false false BoundEntries.nil))
     with passed := some 16 }
@@ -51,7 +51,7 @@ def entry (input : Ptr) : SolanaM Unit :=
 /-! ### A maximum above 16 -/
 
 /-- A declaration that asks for more than `maxPassed`. Such a call still refuses 17 accounts. -/
-def forward20 : BoundCpiSpecExt (Fin 4) UInt64 Unit := { forward with passed := some 20, reserve := 1632 }
+def forward20 : BoundCpiSpecExt (Fin 4) UInt64 Unit := { forward with passed := some 20 }
 
 /-- `entry` with `forward20`. -/
 def entry20 (input : Ptr) : SolanaM Unit :=
@@ -74,18 +74,7 @@ open LeanSVM.Verify.VerifiedHandler
 @[inline] def recordAndForward (now : UInt64) : Handler 1 (Fin 4) 8 UInt64 Unit :=
   { record now with after := fun a slot b p => if a != 0 then forward.toAfter a slot b p else pure () }
 
-theorem forward_sized : Handler.WellSized forward := by
-  refine ⟨by decide, fun a slot b => ?_, by decide, fun a slot b => ?_, fun a slot b => ?_,
-    fun max passing a slot b => ?_⟩
-  · change 9 ≤ 16
-    decide
-  · change 40 + 72 * 2 ≤ 1376
-    decide
-  · simp only [forward, BoundCpiSpecExt.unsigned]
-    decide
-  · cases passing
-    change 40 + 72 * (2 + 16) ≤ 1376
-    decide
+theorem forward_sized : Handler.WellSized forward := .of _
 
 theorem record_safe (now : UInt64) : (recordAndForward now).toUpdateN.Safe := by
   refine (recordAndForward now).toVerifiedHandlerN.safe
