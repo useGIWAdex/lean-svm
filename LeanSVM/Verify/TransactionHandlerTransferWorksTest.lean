@@ -60,13 +60,7 @@ private def deployment : Deployment :=
   { progId := programId, entrypoint, isOffCurve := fun _ => False, isProgPda := fun _ => False,
     userSigns := fun _ => True, pdaSigns := fun _ => False }
 
-private theorem sized : Handler.WellSized sendRewards := by
-  refine ⟨by decide, fun _ _ _ => ?_, by decide, fun _ _ _ => ?_, fun _ _ _ => ?_, fun _ is => nomatch is⟩
-  · change 9 ≤ 16
-    decide
-  all_goals
-    simp only [sendRewards, BoundCpiSpecExt.unsigned]
-    decide
+private theorem sized : Handler.WellSized sendRewards := .of _
 
 /-- The token program accepts the `Transfer` of the rewards on any chain that has the two accounts as here. -/
 private theorem token_accepts (c : Chain) (vaultSame : c.acctOrEmpty vault = chain.acctOrEmpty vault)

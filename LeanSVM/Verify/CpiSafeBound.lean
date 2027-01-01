@@ -55,6 +55,12 @@ structure Sized {ι α β : Type} (spec : BoundCpiSpecExt ι α β) (v : α) (sl
   aligned : ((spec.reserve + 7) &&& 0xfffffffffffffff8) = spec.reserve
   fits : 40 + 72 * (spec.passed.elim 0 id + (spec.entries v slot new).list.length) ≤ spec.reserve.toNat
 
+/-- Every specification is sized, unless its numbers are beyond any stack. -/
+theorem Sized.of {ι α β : Type} {spec : BoundCpiSpecExt ι α β} {v : α} {slot : UInt64} {new : β}
+    (small : spec.sizes.dataBytes + spec.tableRoom < 2 ^ 64 - 8) : Sized spec v slot new := by
+  obtain ⟨dataAligned, aligned, data, tables⟩ := spec.reserves small
+  exact ⟨dataAligned, data ▸ spec.sizes.dataFits v slot new, aligned, tables ▸ spec.tables_fit v slot new⟩
+
 /-! ## Steps that neither look at the handler nor change the runtime's record -/
 
 /-- The step with the handler and the record of its state replaced. -/

@@ -74,7 +74,7 @@ theorem startEpoch_clears : Clears (Handler.entryPda TransactionHandlerSignedTes
       split
       · exact .inr (.inr ⟨signer, rfl, rfl⟩)
       · exact .inl rfl)
-    (fun _ _ _ => ⟨by decide, Nat.le_of_ble_eq_true rfl, by decide, by show 40 + 72 * 3 ≤ 256; decide⟩)
+    (fun _ _ _ => .of (by decide))
     (fun _ _ _ _ => trivial) (by decide) (by decide)
     (fun _ now => TransactionHandlerSignedTest.safe now) (fun _ now => TransactionHandlerSignedTest.bounded now) _ _
 
@@ -89,15 +89,6 @@ theorem changeVote_clears : Clears (Handler.entryPda (DslPdaCanonicalTest.voteRe
 
 open LeanSVM.Svm.CheckerHandlerFixtures.Program in
 example : Clears askEntry := by calls_clear
-
-/-- `ask` with one byte less than its data in the buffer. -/
-def tightAsk (now : UInt64) : AskHandler 0 1 (Fin 3) 1 Unit Unit UInt64 Unit :=
-  { LeanSVM.Svm.CheckerHandlerFixtures.Program.ask now with
-    call := { (LeanSVM.Svm.CheckerHandlerFixtures.Program.ask 0).call with ixReserve := 0 } }
-
-/-- error: certify: the size of the call of `LeanSVM.Verify.CpiSafeTest.tightAsk` is not proved: -/
-#guard_msgs (substring := true) in
-example : Clears (AskHandler.entry tightAsk getClockSlot) := by calls_clear
 
 example : Clears (PassedWalk.Test.sum.entry getClockSlot) := by calls_clear
 
@@ -133,19 +124,58 @@ example : Clears TransactionHandlerSignedTest.storedBumpEntry := by calls_clear
 example : Clears TransactionHandlerSignedTest.lastEpochEntry := by calls_clear
 example : Clears SignedEntryWithTest.storeBumpEntry := by calls_clear
 
-/-- `sendRewards` with one byte less than its data in the buffer. -/
-def tightRewards : BoundCpiSpecExt (Fin 5) UInt64 Unit :=
-  { TransactionHandlerSignedTest.sendRewards with ixReserve := 8 }
+/-! The stack sizes of a call: 9 bytes of data, and 3 accounts. No others that are less can be given. -/
 
-/-- error: certify: the size of the call `LeanSVM.Verify.CpiSafeTest.tightRewards` is not proved: -/
-#guard_msgs (substring := true) in
-open TransactionHandlerSignedTest in
-example : Clears (Handler.signedEntry authority startEpoch tightRewards) := by calls_clear
+example : TransactionHandlerSignedTest.sendRewards.ixReserve = 16 ∧
+    TransactionHandlerSignedTest.sendRewards.reserve = 256 := by decide
 
-/-- error: certify: the size of the call `LeanSVM.Verify.CpiSafeTest.tightRewards` is not proved: -/
-#guard_msgs (substring := true) in
 open TransactionHandlerSignedTest in
-example : Clears (Handler.signedClosesEntry authority startEpoch 0 3 tightRewards) := by calls_clear
+example (sizes : CallSizes sendRewards.data sendRewards.entries) : 16 ≤ sizes.dataBytes ∧ 256 ≤ sizes.tableBytes := by
+  have data : 9 ≤ sizes.dataBytes := sizes.dataFits 0 0 ()
+  have := sizes.dataAligned
+  exact ⟨by omega, sizes.tablesFit 0 0 ()⟩
+
+/-- `sendRewards` with more accounts than any stack holds. -/
+def deepRewards : BoundCpiSpecExt (Fin 5) UInt64 Unit :=
+  { TransactionHandlerSignedTest.sendRewards with passed := some 10000 }
+
+/--
+error: Tactic `decide` proved that the proposition
+  AllocBound.frameTop callDepthCpi + need deepRewards ≤ (STACK_MEM_HI - 184).toNat
+is false
+-/
+#guard_msgs in
+open TransactionHandlerSignedTest in
+example : Clears (Handler.signedEntry authority startEpoch deepRewards) := by calls_clear
+
+/--
+error: Tactic `decide` proved that the proposition
+  AllocBound.frameTop callDepthCpi + need deepRewards ≤ (STACK_MEM_HI - 184).toNat
+is false
+-/
+#guard_msgs in
+open TransactionHandlerSignedTest in
+example : Clears (Handler.signedClosesEntry authority startEpoch 0 3 deepRewards) := by calls_clear
+
+/-- One byte, or nine. -/
+def oneOrNine (amount : UInt64) (_ : UInt64) (_ : Unit) : IxBytes :=
+  if amount = 0 then IxBytes.u8 1 IxBytes.nil else IxBytes.u8 1 (IxBytes.u64 amount IxBytes.nil)
+
+/--
+error: could not synthesize default value for parameter 'sizes' using tactics
+---
+error: the length of the data depends on the values of the call; give `sizes`:
+  oneOrNine
+-/
+#guard_msgs in
+def unmeasured : BoundCpiSpecExt (Fin 5) UInt64 Unit :=
+  .unsigned (.account 4) 4 oneOrNine (fun _ _ _ => BoundEntries.nil)
+
+/-- The same call with its sizes given and proved. -/
+def measured : BoundCpiSpecExt (Fin 5) UInt64 Unit :=
+  .unsigned (.account 4) 4 oneOrNine (fun _ _ _ => BoundEntries.nil)
+    (sizes := ⟨16, 112, fun amount _ _ => by unfold oneOrNine; split <;> exact Nat.le_of_ble_eq_true rfl,
+      fun _ _ _ => Nat.le_of_ble_eq_true rfl, rfl, rfl⟩)
 
 /-! A call that hands on the accounts after the declared ones: unsigned, signed, behind a row that takes them, and with
 the close of a record after it. -/
@@ -156,11 +186,9 @@ example : Clears DslPassedTest.signedUpTo := by calls_clear
 example : Clears DslPassedTest.entry := by calls_clear
 example : Clears DslPassedTest.signedClosesUpTo := by calls_clear
 
-/-- `forward` with a table for 18 accounts in all, and up to 17 further ones declared. -/
+/-- `forward` with one more account than before: the tables follow. -/
 def forward17 : BoundCpiSpecExt (Fin 4) UInt64 Unit := { DslPassedTest.forward with passed := some 17 }
 
-/-- error: certify: the size of the call `LeanSVM.Verify.CpiSafeTest.forward17` is not proved: -/
-#guard_msgs (substring := true) in
 open DslPassedTest in
 example : Clears (Handler.signedEntry authority.gate record forward17) := by calls_clear
 

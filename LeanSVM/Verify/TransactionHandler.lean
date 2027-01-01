@@ -364,6 +364,29 @@ structure WellSized {ι α β : Type} (spec : BoundCpiSpecExt ι α β) : Prop w
   passedFits : ∀ max, spec.passed = some max → ∀ a slot b,
     40 + 72 * ((spec.entries a slot b).list.length + max) ≤ spec.reserve.toNat := by intro _ h; cases h
 
+/-- **Every specification is well sized** if the stack has room for its call, which is a fact about two numbers. -/
+theorem WellSized.of {ι α β : Type} (spec : BoundCpiSpecExt ι α β)
+    (room : STACK_MEM_LO.toNat + spec.sizes.dataBytes + 88 + spec.tableRoom ≤ (STACK_MEM_HI - 40).toNat := by decide) :
+    WellSized spec := by
+  have top : (STACK_MEM_HI - 40).toNat < 2 ^ 64 - 8 := by decide
+  obtain ⟨ixAligned, aligned, ix, tables⟩ := spec.reserves (by omega)
+  refine ⟨ixAligned, fun a slot b => ix ▸ spec.sizes.dataFits a slot b, aligned, fun a slot b => ?_,
+    fun a slot b => ?_, fun max passing a slot b => ?_⟩
+  · have := spec.tables_fit a slot b
+    omega
+  · have signer : (PdaSpecN.optReserve (spec.signer a slot b)).toNat ≤ 88 := by
+      cases spec.signer a slot b with
+      | none => exact Nat.zero_le _
+      | some pda =>
+        change (PdaSpecN.reserve pda).toNat ≤ 88
+        unfold PdaSpecN.reserve
+        split <;> decide
+    omega
+  · have := spec.tables_fit a slot b
+    rw [passing] at this
+    change 40 + 72 * (max + _) ≤ _ at this
+    omega
+
 /-- A call reads only the declared accounts, so the accounts after them make no difference to it. -/
 theorem invoke_trailing {ι : Type} (target : TargetKey ι) (reserve ixReserve : UInt64) (program : AccountView)
     (data : IxBytes) (entries : BoundEntries ι) (signer : Option (CallSigner ι)) (p : Query.Cursor ι)

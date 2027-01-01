@@ -20,7 +20,7 @@ private def calleeId : Pubkey := ⟨99, 0, 0, 0⟩
 
 /-- The program in slot 0 gets the one data byte 7 and no account. -/
 def pingCall : BoundCpiSpecExt (Fin 1) Unit Unit :=
-  BoundCpiSpecExt.unsigned (.const calleeId) 0 40 8 (fun _ _ _ => IxBytes.u8 7 IxBytes.nil)
+  BoundCpiSpecExt.unsigned (.const calleeId) 0 (fun _ _ _ => IxBytes.u8 7 IxBytes.nil)
     (fun _ _ _ => BoundEntries.nil)
 
 def ping (_ : UInt64) : Handler 0 (Fin 1) 0 Unit Unit where
@@ -106,18 +106,7 @@ private theorem bounds : AgaveTxBounds start metas [] packet := by
   unfold AgaveTxBounds
   decide +kernel
 
-private theorem sized : Handler.WellSized pingCall :=
-  { ixAligned := by decide
-    ixFits := fun _ _ _ => by
-      change 1 ≤ 8
-      decide
-    aligned := by decide
-    sized := fun _ _ _ => by
-      change 40 ≤ 40
-      decide
-    room := fun _ _ _ => by
-      change STACK_MEM_LO.toNat + 8 + 0 + 40 ≤ (STACK_MEM_HI - 40).toNat
-      decide }
+private theorem sized : Handler.WellSized pingCall := .of _
 
 /-- The call step succeeds in every state that `works` can reach with this callee. -/
 private theorem call_step (s : SvmState)
@@ -166,12 +155,12 @@ private theorem call_step (s : SvmState)
     rw [u64_add_0, len] at bytes
     have one := congrArg (fun l : List UInt8 => l.head?) bytes
     simpa [memReadBytes, data, IxBytes.toBytes, IxBytes.u8, IxBytes.nil, ixAtomsToBytes, IxAtom.toBytes] using one
-  obtain ⟨v, t, run, -⟩ := CpiInvokeAuto.CpiMarshalForward.invokeSigned_forward (reserve := 40) (s := u)
+  obtain ⟨v, t, run, -⟩ := CpiInvokeAuto.CpiMarshalForward.invokeSigned_forward (reserve := 112) (s := u)
     (program := p.slot 0) (ix := ⟨s.stackSp - 8, 1⟩) (entries := []) (views := []) (groups := 0) (count := 0)
     (by decide) (by decide) ⟨by
-      change 40 ≤ u.stackSp.toNat
+      change 112 ≤ u.stackSp.toNat
       omega, by omega⟩ (UInt64.lt_iff_toNat_lt.mpr (by
-      change 40 < u.stackSp.toNat
+      change 112 < u.stackSp.toNat
       omega)) (by decide) (by decide) (fun _ no => nomatch no) (fun _ _ => rfl) (fun _ no => nomatch no)
     (fun _ no => nomatch no) List.nodup_nil (fun _ _ _ no => nomatch no) (fun w _ same _ some_ => by
       rw [same, unchanged.2.1] at some_
@@ -179,8 +168,8 @@ private theorem call_step (s : SvmState)
       intro _
       refine ⟨w.mem, ?_, ?_, ?_, ?_⟩
       all_goals
-        have infos : ((CpiInvokeAuto.callArgs (u.stackSp - 40) [] [] 0 0).inv w).infos = [] := wire.infos
-        have active : cpiActiveInfos w.mem ((CpiInvokeAuto.callArgs (u.stackSp - 40) [] [] 0 0).inv w) = [] := by
+        have infos : ((CpiInvokeAuto.callArgs (u.stackSp - 112) [] [] 0 0).inv w).infos = [] := wire.infos
+        have active : cpiActiveInfos w.mem ((CpiInvokeAuto.callArgs (u.stackSp - 112) [] [] 0 0).inv w) = [] := by
           unfold cpiActiveInfos
           rw [infos]
           rfl
@@ -224,14 +213,14 @@ private theorem call_step (s : SvmState)
   have body : pingCall.toAfter () start.slot () p s =
       (requireProgTarget (p.slot 0) (.const calleeId) p Err.incorrectProgramId >>= fun _ =>
         stackAlloc 8 >>= fun buf => data.emit buf 0
-          (CpiInvokeAuto.invokeSigned 40 (p.slot 0) ⟨buf, data.len⟩ [] [] 0 0)) s := by
+          (CpiInvokeAuto.invokeSigned 112 (p.slot 0) ⟨buf, data.len⟩ [] [] 0 0)) s := by
     unfold BoundCpiSpecExt.toAfter invokeBoundExt
     simp only [pingCall, BoundCpiSpecExt.unsigned, invokeBody_eq_invokeSigned]
     rfl
   rw [body, CheckedDispatch.bind_ok target, CheckedDispatch.bind_ok first]
   have step : data.emit (s.stackSp - 8) 0
-      (CpiInvokeAuto.invokeSigned 40 (p.slot 0) ⟨s.stackSp - 8, data.len⟩ [] [] 0 0) s1 =
-      CpiInvokeAuto.invokeSigned 40 (p.slot 0) ⟨s.stackSp - 8, 1⟩ [] [] 0 0 u := by
+      (CpiInvokeAuto.invokeSigned 112 (p.slot 0) ⟨s.stackSp - 8, data.len⟩ [] [] 0 0) s1 =
+      CpiInvokeAuto.invokeSigned 112 (p.slot 0) ⟨s.stackSp - 8, 1⟩ [] [] 0 0 u := by
     have written : data.emit (s.stackSp - 8) 0 (Pure.pure ()) s1 = .ok () u := emitted
     cases written
     rfl
@@ -312,7 +301,7 @@ theorem field_kept : (TargetKey.field (0 : Fin 1) 40).apartFrom 0 [8, 16, 72] = 
 
 /-- As `pingCall`, for the program whose key is at the start of account 1. -/
 def fieldCall : BoundCpiSpecExt (Fin 2) Unit Unit :=
-  BoundCpiSpecExt.unsigned (.field 1 0) 0 40 8 (fun _ _ _ => IxBytes.u8 7 IxBytes.nil) (fun _ _ _ => BoundEntries.nil)
+  BoundCpiSpecExt.unsigned (.field 1 0) 0 (fun _ _ _ => IxBytes.u8 7 IxBytes.nil) (fun _ _ _ => BoundEntries.nil)
 
 def fieldPing (_ : UInt64) : Handler 0 (Fin 2) 0 Unit Unit where
   targets := Fin.elim0
@@ -324,18 +313,7 @@ def fieldPing (_ : UInt64) : Handler 0 (Fin 2) 0 Unit Unit where
   event := fun _ _ _ => ⟨8, 0, 0, 0, 0⟩
   after := fun a slot b p => fieldCall.toAfter a slot b p
 
-private theorem field_sized : Handler.WellSized fieldCall :=
-  { ixAligned := by decide
-    ixFits := fun _ _ _ => by
-      change 1 ≤ 8
-      decide
-    aligned := by decide
-    sized := fun _ _ _ => by
-      change 40 ≤ 40
-      decide
-    room := fun _ _ _ => by
-      change STACK_MEM_LO.toNat + 8 + 0 + 40 ≤ (STACK_MEM_HI - 40).toNat
-      decide }
+private theorem field_sized : Handler.WellSized fieldCall := .of _
 
 /-- What a call of `fieldPing` asks: two different accounts, the second with room for a key, the first the program
 that the key names, and that program accepts the data 7 and no account. -/

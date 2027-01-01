@@ -26,7 +26,7 @@ structure Pause where
 
 /-- `[context writable, portfolio read-only, authority signs]`, one byte, to the program the vault names. -/
 def stopQuoting : BoundCpiSpecExt (Fin 5) Pause Unit :=
-  .signed (field 0 8) 3 256 16
+  .signed (field 0 8) 3
     (fun _ _ _ => IxBytes.u8 3 IxBytes.nil)
     (fun _ _ _ => BoundEntries.cons 4 false true (BoundEntries.cons 1 false false
       (BoundEntries.cons 2 true false BoundEntries.nil)))
@@ -74,11 +74,7 @@ theorem pause_bounded (now : UInt64) : (pause now).toUpdateN.Bounded := by
   exact ⟨vault.fits (by decide) (by decide), fun _ _ =>
     ⟨ctx.fits (off := 8) (w := 1) (by decide) (by decide), fun _ _ => trivial⟩⟩
 
-theorem stopQuoting_sized : Handler.WellSized stopQuoting := by
-  refine ⟨by decide, fun a slot b => ?_, by decide, fun a slot b => ?_, fun a slot b => ?_, fun _ h => nomatch h⟩
-  all_goals
-    simp only [stopQuoting, BoundCpiSpecExt.signed]
-    decide
+theorem stopQuoting_sized : Handler.WellSized stopQuoting := .of _
 
 /-- One successful pause: what was checked, the call (none for a matcher that never quotes), and the write. -/
 theorem pause_sound {c c' : Chain} {ms : List TxAccMeta} {sg : List Pubkey} {ix : ByteArray} {pid : Pubkey}

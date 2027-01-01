@@ -30,7 +30,7 @@ private def pda : Pubkey := ⟨5734459557553534251, 5184284971611924122, 1398233
 
 /-- The amount due, minted from the mint (2) to the staking account (3), signed for account 1. -/
 def mintRewards : BoundCpiSpecExt (Fin 5) UInt64 Unit :=
-  .unsigned (.const splTokenProgId) 4 256 16
+  .unsigned (.const splTokenProgId) 4
     (fun due _ _ => IxBytes.u8 7 (IxBytes.u64 due IxBytes.nil))
     (fun _ _ _ => BoundEntries.cons 2 true false (BoundEntries.cons 3 true false
       (BoundEntries.cons 1 false true BoundEntries.nil)))
@@ -71,13 +71,7 @@ private def deployment : Deployment :=
   { progId := programId, entrypoint, isOffCurve := fun _ => False, isProgPda := fun _ => False,
     userSigns := fun _ => True, pdaSigns := fun _ => False }
 
-private theorem sized : Handler.WellSized mintRewards := by
-  refine ⟨by decide, fun _ _ _ => ?_, by decide, fun _ _ _ => ?_, fun _ _ _ => ?_, fun _ h => nomatch h⟩
-  · change 9 ≤ 16
-    decide
-  all_goals
-    simp only [mintRewards, BoundCpiSpecExt.unsigned]
-    decide
+private theorem sized : Handler.WellSized mintRewards := .of _
 
 /-- The token program accepts the `MintTo` of the rewards on any chain that has the mint and the account as here. -/
 private theorem token_accepts (c : Chain) (mintSame : c.acctOrEmpty mint = chain.acctOrEmpty mint)

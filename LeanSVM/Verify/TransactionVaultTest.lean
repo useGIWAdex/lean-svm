@@ -27,7 +27,7 @@ def cell : AccountSpec (Fin 7) := { writable := true, owner := .program, minSize
 
 /-- The token transfer of the amount in the instruction, from account 2 to account 3, in the name of account 4. -/
 def transfer : BoundCpiSpecExt (Fin 7) UInt64 Unit :=
-  .unsigned (.const splTokenProgId) 5 256 16
+  .unsigned (.const splTokenProgId) 5
     (fun amount _ _ => IxBytes.u8 3 (IxBytes.u64 amount IxBytes.nil))
     (fun _ _ _ => BoundEntries.cons 2 true false (BoundEntries.cons 3 true false
       (BoundEntries.cons 4 false true BoundEntries.nil)))
@@ -108,13 +108,7 @@ private theorem withdraw_safe (now : UInt64) : (withdraw now).toUpdateN.Safe :=
   (withdraw now).safe (tSpecs := fun i => i.elim0) (fun i => i.elim0) (fun i => i.elim0) (fun i => i.elim0)
     (fun i => i.elim0) (fun _ _ _ _ _ _ _ _ _ i => i.elim0)
 private theorem withdraw_bounded (now : UInt64) : (withdraw now).toUpdateN.Bounded := by dsl_bounded withdraw now
-private theorem transfer_sized : Handler.WellSized transfer := by
-  refine ⟨by decide, fun _ _ _ => ?_, by decide, fun _ _ _ => ?_, fun _ _ _ => ?_, fun _ h => nomatch h⟩
-  · change 9 ≤ 16
-    decide
-  all_goals
-    simp only [transfer, BoundCpiSpecExt.unsigned]
-    decide
+private theorem transfer_sized : Handler.WellSized transfer := .of _
 
 /-- The one call of an instruction does not pass the authority as a signer unless the instruction is the owner's
     `withdraw`. -/

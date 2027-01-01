@@ -785,6 +785,12 @@ theorem toAfterSigned_guardedAfter {C : Clear} [GuardCode] (covers : ∀ m inv, 
     (fun _ => standing.further) shown <;>
     rw [standing.stack] <;> omega
 
+private theorem multiple {size : UInt64} (aligned : ((size + 7) &&& 0xfffffffffffffff8) = size) :
+    size.toNat % 8 = 0 := by
+  have value := congrArg UInt64.toNat aligned
+  rw [align8Mask_toNat] at value
+  omega
+
 /-- A call written out as `invokeBoundExt` over accounts `q` that are among the handler's, as a hand-written `after`
 makes it: `spec` holds its numbers. `shown` may use that the key and the owner of each account lie in the input, which
 seeds such as a stored bump's name. -/
@@ -801,8 +807,11 @@ theorem invoke_guardedAfter {C : Clear} [GuardCode] (covers : ∀ m inv, Seen cp
     GuardedAfter C top p (invokeBoundExt target reserve ixReserve (q.slot program) data entries signer q err) := by
   intro s standing
   let spec : BoundCpiSpecExt (Fin m) Unit Unit :=
-    { target := target, progSlot := program, reserve := reserve, ixReserve := ixReserve, data := fun _ _ _ => data,
-      entries := fun _ _ _ => entries, err := err }
+    { target := target, progSlot := program, data := fun _ _ _ => data, entries := fun _ _ _ => entries, err := err
+      sizes := ⟨ixReserve.toNat, reserve.toNat, fun _ _ _ => dataFits, fun _ _ _ => fits, multiple dataAligned,
+        multiple aligned⟩ }
+  have sizeIs : spec.reserve = reserve := UInt64.ofNat_toNat
+  have ixSizeIs : spec.ixReserve = ixReserve := UInt64.ofNat_toNat
   have account : ∀ i, InputAccount s (q.slot i) := fun i => by
     obtain ⟨j, same⟩ := among i
     rw [same]
@@ -811,16 +820,21 @@ theorem invoke_guardedAfter {C : Clear} [GuardCode] (covers : ∀ m inv, Seen cp
     refine ⟨?_, ?_, standing.slots, account _, fun e _ => account _⟩ <;>
       rw [standing.stack]
     · omega
-    · exact stack
+    · unfold need
+      rw [sizeIs, ixSizeIs]
+      exact stack
   have body : invokeBoundExt target reserve ixReserve (q.slot program) data entries signer q err =
       (requireProgTarget (q.slot program) target q err >>= fun _ =>
         stackAlloc ixReserve >>= fun buf => data.emit buf 0
           (CallSigner.withOpt signer q fun groups count => Handler.callBody spec q () 0 () buf groups count)) := by
     unfold invokeBoundExt
-    simp only [Handler.callBody, spec, invokeBody_eq_invokeSigned]
-  rw [body]
+    simp only [Handler.callBody, sizeIs, spec, invokeBody_eq_invokeSigned]
+  rw [body, ← ixSizeIs]
   exact guarded covers (spec := spec) (p := q) (v := ()) (slot := 0) (new := ())
-    ⟨dataAligned, dataFits, aligned, (Nat.zero_add _).symm ▸ fits⟩ ready (fun _ no => nomatch no) signer
+    (.of (by
+      change ixReserve.toNat + reserve.toNat < _
+      have : stackCell.toNat < 2 ^ 64 - 8 := by decide
+      omega)) ready (fun _ no => nomatch no) signer
     (shown fun i => (account i).keys)
 
 /-- **Form 2, a whole entry.** Besides `safe` and `bounded`, all premises are the declaration and numbers of the
