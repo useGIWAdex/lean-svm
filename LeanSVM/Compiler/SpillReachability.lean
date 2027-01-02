@@ -7455,7 +7455,7 @@ def SyscallRodataOk (scert : SpillProgCert) (p : Program) (x : Input) : Prop :=
   (scert.allocLo.isSome = true ∧ ∀ f dst sym args ss ir env,
     IRReach p x f (.stmts (.syscall dst sym args :: ss)) ir env →
     sym ∈ ["sol_log_64_", "sol_log_compute_units_", "sol_get_clock_sysvar", "sol_get_rent_sysvar",
-      "sol_create_program_address", "sol_try_find_program_address"])
+      "sol_create_program_address", "sol_try_find_program_address", "sol_memcpy_", "sol_memset_", "sol_memcmp_"])
 
 /-- A clock or rent pointer the spill check passed lies in the stack region or above it. -/
 private theorem sysvarPtr_lo {allocLo : Option Int} {sp spLo spHi frameLo : Int}
@@ -7529,23 +7529,27 @@ private theorem syscall_mirror {fcert ec hs scert p} {x : Input} {walk? : Option
       refine with_envModels_reg_val hPre r fun k' hReg => ?_
       exact sysvarPtr_lo hLo (plain_of_cellSpan hReg pos hSpan) hHost
         fun lo eq => (checkSpillProgWith_floorRange hProg lo eq).1
-  have pda : sym = "sol_create_program_address" ∨ sym = "sol_try_find_program_address" →
+  have above : (∀ a : UInt64, a.toNat < 0x200001000 → mem' a = ir.mem a) →
       RodataMirror mem' x.rodataBase p.rodata := by
-    intro h
-    have keeps := solanaSyscallSem_pda_keeps_below h (regs_of_env hPre)
-      (stepSpillStmtWith_syscall_keeps hStep alloc) hSys
-    intro i hi
+    intro keeps i hi
     have lo : STACK_MEM_LO.toNat = 8589934592 := rfl
     have : (x.rodataBase + UInt64.ofNat i).toNat = x.rodataBase.toNat + i := by
       rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega),
         Nat.mod_eq_of_lt (by omega)]
     rw [keeps _ (by omega)]
     exact hMir i hi
+  have pda := fun h => above (solanaSyscallSem_pda_keeps_below h (regs_of_env hPre)
+    (stepSpillStmtWith_syscall_keeps hStep alloc) hSys)
+  have mem := fun h => above (solanaSyscallSem_mem_keeps_below h (regs_of_env hPre)
+    (stepSpillStmtWith_syscall_keeps hStep alloc) hSys)
   simp only [List.mem_cons, List.not_mem_nil, or_false] at allowed
-  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl
-  rotate_right 2
+  rcases allowed with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rotate_right 5
   · exact pda (.inl rfl)
   · exact pda (.inr rfl)
+  · exact mem (.inl rfl)
+  · exact mem (.inr (.inl rfl))
+  · exact mem (.inr (.inr rfl))
   · simp only [CompileProofs.solanaSyscallSem, sysLog64] at hSys
     cases hSys
     exact hMir

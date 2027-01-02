@@ -273,7 +273,7 @@ def renderKernelModules (env : Environment) (modName targetMod : String) (entry 
   let ctx : LowerCertificate.LowerCtx := ⟨ev.monoProg, ev.rodata, res.rawProg, ev.lowerCert⟩
   unless ReturnDataDischarge.checkExternSupported ctx do
     throw ("unsupported syscall: the certificate covers set_return_data, sha256, the program-address calls, " ++
-      "log_64, log_compute_units, clock, rent and calls to other programs only")
+      "memcpy, memset, memcmp, log_64, log_compute_units, clock, rent and calls to other programs only")
   let calls := HostSafeCert.programUsesSyscall res.optProg "sol_invoke_signed_c"
   if calls then
     unless statesCertifiedElf res do

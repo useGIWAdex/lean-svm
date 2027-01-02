@@ -41,6 +41,51 @@ def logComputeUnitsEntry (input : Ptr) : SolanaM Unit := do
   sysLogComputeUnits
   rawStoreU64 (input + 104) n
 
+/-- `sol_memcpy_` from the input into a stack buffer, then a word of the copy. -/
+def memcpyEntry (input : Ptr) : SolanaM Unit := do
+  let n ← rawLoadU64 input
+  SolanaM.require (n != 0) 1
+  let buf ← stackAlloc 32
+  memcpy buf (input + 16) 32
+  let word ← loadU64 buf 24
+  rawStoreU64 (input + 96) word
+
+/-- `sol_memset_` over a stack buffer, then a word of it. -/
+def memsetEntry (input : Ptr) : SolanaM Unit := do
+  let n ← rawLoadU64 input
+  SolanaM.require (n != 0) 1
+  let buf ← stackAlloc 32
+  memset buf 7 32
+  let word ← loadU64 buf 8
+  rawStoreU64 (input + 96) word
+
+/-- `sol_memcmp_` of two keys in the input. The result goes into a stack buffer. -/
+def memcmpEntry (input : Ptr) : SolanaM Unit := do
+  let n ← rawLoadU64 input
+  SolanaM.require (n != 0) 1
+  let buf ← stackAlloc 8
+  sysMemcmp (input + 16) (input + 48) 32 buf
+  let order ← loadU32 buf 0
+  rawStoreU64 (input + 96) order.toUInt64
+
+/-- The length of the copy comes from the input: refused. -/
+def memcpyInputLengthEntry (input : Ptr) : SolanaM Unit := do
+  let n ← rawLoadU64 input
+  SolanaM.require (n ≤ 32) 1
+  let buf ← stackAlloc 32
+  memcpy buf (input + 16) n
+  let word ← loadU64 buf 24
+  rawStoreU64 (input + 96) word
+
+/-- Copies the stack cell, whose content differs between SolanaM and sBPF: refused. -/
+def memcpyFromCellEntry (input : Ptr) : SolanaM Unit := do
+  let n ← rawLoadU64 input
+  SolanaM.require (n != 0) 1
+  let buf ← stackAlloc 32
+  memcpy buf 0x20003FFF8 8
+  let word ← loadU64 buf 0
+  rawStoreU64 (input + 96) word
+
 /-- Hashes one 8-byte slice. The descriptor `(input + 96, 8)` is written into account memory
     first, so both it and the bytes it names are in account memory for every input. -/
 def sha256Entry (input : Ptr) : SolanaM Unit := do

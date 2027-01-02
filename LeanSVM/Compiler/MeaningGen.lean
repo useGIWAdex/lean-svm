@@ -689,6 +689,8 @@ private def storeWidth (fn : Lean.Name) : Option Nat :=
 private def tells : List (String × String × String) :=
   [("sol_log_64_", "sysLog64", "tells_log64"),
    ("sol_log_compute_units_", "sysLogComputeUnits", "tells_logComputeUnits"),
+   ("sol_memcpy_", "sysMemcpy", "tells_memcpy"), ("sol_memcmp_", "sysMemcmp", "tells_memcmp"),
+   ("sol_memset_", "sysMemset", "tells_memset"),
    ("sol_set_return_data", "sysSetReturnData", "tells_setReturnData")]
 
 mutual

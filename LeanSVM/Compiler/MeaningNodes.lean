@@ -333,6 +333,24 @@ theorem tells_log64 {a b c d e : UInt64} :
 theorem tells_logComputeUnits : Tells "sol_log_compute_units_" [] sysLogComputeUnits :=
   ⟨fun _ => refusal_other (by decide), _, rfl, fun _ => rfl⟩
 
+theorem tells_memcpy {dst src len : UInt64} :
+    Tells "sol_memcpy_" [.scalar dst, .scalar src, .scalar len] (sysMemcpy dst src len) :=
+  ⟨fun _ => rfl, _, rfl, fun mc => by
+    cases hs : sysMemcpy dst src len (SvmState.ofMemMeta mc.mem mc.host) <;>
+      simp only [LeanSVM.Compiler.CompileProofs.solanaSyscallSem, hs]⟩
+
+theorem tells_memcmp {a b len res : UInt64} :
+    Tells "sol_memcmp_" [.scalar a, .scalar b, .scalar len, .scalar res] (sysMemcmp a b len res) :=
+  ⟨fun _ => rfl, _, rfl, fun mc => by
+    cases hs : sysMemcmp a b len res (SvmState.ofMemMeta mc.mem mc.host) <;>
+      simp only [LeanSVM.Compiler.CompileProofs.solanaSyscallSem, hs]⟩
+
+theorem tells_memset {dst val len : UInt64} :
+    Tells "sol_memset_" [.scalar dst, .scalar val, .scalar len] (sysMemset dst val len) :=
+  ⟨fun _ => rfl, _, rfl, fun mc => by
+    cases hs : sysMemset dst val len (SvmState.ofMemMeta mc.mem mc.host) <;>
+      simp only [LeanSVM.Compiler.CompileProofs.solanaSyscallSem, hs]⟩
+
 theorem tells_setReturnData {p len : UInt64} :
     Tells "sol_set_return_data" [.scalar p, .scalar len] (sysSetReturnData p len) :=
   ⟨fun _ => rfl, _, rfl, fun mc => by

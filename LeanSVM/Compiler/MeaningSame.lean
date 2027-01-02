@@ -6323,6 +6323,30 @@ theorem neverErr0_sysSetReturnData (p len : UInt64) : NeverErr0 (sysSetReturnDat
     decide
   · cases h
 
+theorem neverErr0_sysMemcpy (dst src len : UInt64) : NeverErr0 (sysMemcpy dst src len) := by
+  intro s e s' h
+  rw [sysMemcpy_eq_loop] at h
+  split at h
+  · cases h
+    decide
+  · cases h
+
+theorem neverErr0_sysMemset (dst val len : UInt64) : NeverErr0 (sysMemset dst val len) := by
+  intro s e s' h
+  unfold sysMemset at h
+  split at h
+  · cases h
+    decide
+  · cases h
+
+theorem neverErr0_sysMemcmp (a b len res : UInt64) : NeverErr0 (sysMemcmp a b len res) := by
+  intro s e s' h
+  unfold sysMemcmp at h
+  split at h
+  · cases h
+    decide
+  · cases h
+
 theorem neverErr0_sysInvokeSignedC (ix infos n seeds k : UInt64) : NeverErr0 (sysInvokeSignedC ix infos n seeds k) := by
   intro s e s' h
   unfold sysInvokeSignedC at h
@@ -6442,6 +6466,9 @@ macro_rules
                  | with_reducible exact NeverErr0.fail (by decide)
                  | with_reducible exact NeverErr0.fail (by assumption)
                  | with_reducible exact neverErr0_sysSetReturnData _ _
+                 | with_reducible exact neverErr0_sysMemcpy _ _ _
+                 | with_reducible exact neverErr0_sysMemset _ _ _
+                 | with_reducible exact neverErr0_sysMemcmp _ _ _ _
                  | with_reducible exact neverErr0_sysSha256 _ _ _
                  | with_reducible exact neverErr0_sysGetClock _
                  | with_reducible exact neverErr0_sysGetRent _

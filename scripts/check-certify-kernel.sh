@@ -154,6 +154,13 @@ passes "$sys" "$sys.sha256Entry" certifiedElf_so
 passes "$sys" "$sys.sha256PairEntry" certifiedElf_so
 passes "$sys" "$sys.log64Entry" certifiedElf_so
 passes "$sys" "$sys.logComputeUnitsEntry" certifiedElf_so
+# The memory calls, with a stack buffer and constant lengths. A length from the input is refused, and so is a copy of
+# the stack cell.
+passes "$sys" "$sys.memcpyEntry" certifiedElf_so
+passes "$sys" "$sys.memsetEntry" certifiedElf_so
+passes "$sys" "$sys.memcmpEntry" certifiedElf_so
+refused "$sys" "$sys.memcpyInputLengthEntry" "TraceSpillSafe violation"
+refused "$sys" "$sys.memcpyFromCellEntry" "memory calls with a constant length"
 # A syscall that can be refused, on one side of a branch.
 passes "$sys" "$sys.refusingReturnDataEntry" certifiedElf_so
 passes "$sys" "$sys.clockSlotAndTsEntry" certifiedElf_so

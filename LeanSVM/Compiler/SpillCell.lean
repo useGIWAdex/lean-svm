@@ -35,6 +35,12 @@ def spillInBuffer (p : SpillVal) : Bool :=
   | .regionPtr bl .. => decide (0 ≤ bl)
   | _ => false
 
+/-- A pointer into an `alloc` buffer or into the input: above the frames, so above `.rodata`. -/
+def spillAboveFrames (p : SpillVal) : Bool :=
+  spillInBuffer p || match spillAddr p with
+    | .inputPtr .. => true
+    | _ => false
+
 /-- The `n` bytes at `w` may be written in a program with `alloc`. -/
 def cellSpan (spHi : Int) (p : SpillVal) (n : Nat) : Bool := spillAccessOk spHi p n && spillBelowCell spHi p n
 
@@ -121,6 +127,14 @@ private theorem memcpy_away (dst src len a : UInt64) (s s' : SvmState) {n : Nat}
   · cases run
   cases run
   exact loop _ _ (Nat.le_refl _)
+
+private theorem memcmp_away (x y len out a : UInt64) (s s' : SvmState) (h : Away out 4 a)
+    (run : sysMemcmp x y len out s = .ok () s') : s'.mem a = s.mem a := by
+  unfold sysMemcmp at run
+  split at run
+  · cases run
+  cases run
+  exact writeU32_away _ _ _ _ h
 
 private theorem unit_some {st : SvmStep Unit} {rv : UInt64} {mem' : UInt64 → UInt8} {env' : CompileProofs.SvmMeta}
     (h : (match st with | .ok () s' => some (0, s'.mem, s'.toMeta) | .err _ _ => none) = some (rv, mem', env')) :
@@ -321,9 +335,9 @@ def syscallKeepsCell (spHi : Int) (env : SpillEnv) (sym : String) (args : Array 
     | _ => false
   match sym with
   | "sol_log_64_" | "sol_log_compute_units_" => true
-  | "sol_memset_" => upTo 2 fun n => cellSpan spHi (a 0) n
-  | "sol_memcpy_" => upTo 2 fun n => cellSpan spHi (a 0) n
-  | "sol_memcmp_" => cellSpan spHi (a 3) 4
+  | "sol_memset_" => upTo 2 fun n => cellSpan spHi (a 0) n && (n == 0 || spillAboveFrames (a 0))
+  | "sol_memcpy_" => upTo 2 fun n => cellSpan spHi (a 0) n && (n == 0 || spillAboveFrames (a 0))
+  | "sol_memcmp_" => cellSpan spHi (a 3) 4 && spillAboveFrames (a 3)
   | "sol_get_clock_sysvar" => cellSpan spHi (a 0) 40
   | "sol_get_rent_sysvar" => cellSpan spHi (a 0) 24
   | "sol_get_return_data" => upTo 1 fun n => n == 0 || (cellSpan spHi (a 0) n && cellSpan spHi (a 2) 32)
@@ -499,22 +513,17 @@ theorem solanaSyscallSem_keeps_cell {sp spHi frameLo : Int} {env : SpillEnv} {sy
   · simp only [CompileProofs.solanaSyscallSem, sysLogComputeUnits] at hSys
     cases hSys
     rfl
-  · obtain ⟨n, le, ok⟩ := bounded 2 _ hOk
+  · obtain ⟨n, le, ok⟩ := bounded 2 (fun n => cellSpan spHi (v 0) n && (n == 0 || spillAboveFrames (v 0))) hOk
     simp only [CompileProofs.solanaSyscallSem] at hSys
     obtain ⟨s', hR, rfl⟩ := unit_some hSys
-    exact memset_away _ _ _ _ _ _ (e3 ▸ le) (e1 ▸ away 0 n ok) hR
-  · obtain ⟨n, le, ok⟩ := bounded 2 _ hOk
+    exact memset_away _ _ _ _ _ _ (e3 ▸ le) (e1 ▸ away 0 n (Bool.and_eq_true _ _ |>.mp ok).1) hR
+  · obtain ⟨n, le, ok⟩ := bounded 2 (fun n => cellSpan spHi (v 0) n && (n == 0 || spillAboveFrames (v 0))) hOk
     simp only [CompileProofs.solanaSyscallSem] at hSys
     obtain ⟨s', hR, rfl⟩ := unit_some hSys
-    exact memcpy_away _ _ _ _ _ _ (e3 ▸ le) (e1 ▸ away 0 n ok) hR
-  · have out := e4 ▸ away 3 4 hOk
-    simp only [CompileProofs.solanaSyscallSem] at hSys
+    exact memcpy_away _ _ _ _ _ _ (e3 ▸ le) (e1 ▸ away 0 n (Bool.and_eq_true _ _ |>.mp ok).1) hR
+  · simp only [CompileProofs.solanaSyscallSem] at hSys
     obtain ⟨s', hR, rfl⟩ := unit_some hSys
-    unfold sysMemcmp at hR
-    split at hR
-    · cases hR
-    cases hR
-    exact writeU32_away _ _ _ _ out
+    exact memcmp_away _ _ _ _ _ _ _ (e4 ▸ away 3 4 (Bool.and_eq_true _ _ |>.mp hOk).1) hR
   · have out := e1 ▸ away 0 40 hOk
     have part : ∀ d : Nat, d + 8 ≤ 40 → Away ((evalCallArgs ir args).1 + UInt64.ofNat d) 8 a := by
       intro d hd
@@ -797,6 +806,68 @@ theorem solanaSyscallSem_pda_keeps_below {sp spHi frameLo : Int} {env : SpillEnv
       cases hR
       rw [writeBytes_away _ _ _ _ (Nat.le_of_eq (tryFindPda_some_spec _ _ hf).2.2.2.1) out]
       exact writeU8_away _ _ _ _ bumpOut
+
+/-- A span that `cellSpan` accepts, in a buffer or in the input, is above the frames. -/
+private theorem above_frames {sp spHi frameLo : Int} {p : SpillVal} {w a : UInt64} {n : Nat}
+    (hM : p.Models sp frameLo w ∨ Opaque p w) (hOk : cellSpan spHi p n = true)
+    (hB : (n == 0 || spillAboveFrames p) = true) (ha : a.toNat < 0x200001000) : Away w n a := by
+  rcases (Bool.or_eq_true _ _).mp hB with zero | hB
+  · exact Or.inl (beq_iff_eq.mp zero)
+  unfold spillAboveFrames at hB
+  rw [Bool.or_eq_true] at hB
+  rcases hB with hB | hB
+  · exact pda_output_above hM hOk hB ha
+  rcases hM with hM | op
+  · simp only [cellSpan, spillAccessOk, Bool.and_eq_true] at hOk
+    have hWr := hOk.1.1
+    have size := w.toNat_lt
+    simp only [SpillVal.Models, spillWritable] at hM hWr
+    cases hv : spillAddr p
+    all_goals rw [hv] at hM hWr hB
+    all_goals try exact Bool.noConfusion hB
+    simp only [spillInput, Bool.and_eq_true, decide_eq_true_eq] at hWr
+    right
+    omega
+  · exact Or.inl (op.1 _ _ hOk)
+
+/-- A memory call that `syscallKeepsCell` accepts writes nothing below the `alloc` buffers. -/
+theorem solanaSyscallSem_mem_keeps_below {sp spHi frameLo : Int} {env : SpillEnv} {sym : String} {args : Array VReg}
+    {ir : IRState} {rv : UInt64} {mem' : UInt64 → UInt8} {md env' : CompileProofs.SvmMeta}
+    (hMem : sym = "sol_memcpy_" ∨ sym = "sol_memset_" ∨ sym = "sol_memcmp_")
+    (hRegs : ∀ r, (env.get r).Models sp frameLo (ir.vregs r) ∨ Opaque (env.get r) (ir.vregs r))
+    (hOk : syscallKeepsCell spHi env sym args = true)
+    (hSys : CompileProofs.solanaSyscallSem.call sym (evalCallArgs ir args) ir.mem md = some (rv, mem', env')) :
+    ∀ a : UInt64, a.toNat < 0x200001000 → mem' a = ir.mem a := by
+  intro a ha
+  let v (i : Nat) := (args[i]?.map env.get).getD .unknown
+  let w (i : Nat) : UInt64 := if h : i < args.size then ir.vregs args[i] else 0
+  have models : ∀ i, (v i).Models sp frameLo (w i) ∨ Opaque (v i) (w i) := fun i => by
+    by_cases h : i < args.size
+    · simp only [v, w, Array.getElem?_eq_getElem h, Option.map_some, Option.getD_some, h, ↓reduceDIte]
+      exact hRegs _
+    · simp only [v, w, Array.getElem?_eq_none (Nat.le_of_not_lt h), Option.map_none, Option.getD_none, h,
+        ↓reduceDIte]
+      exact Or.inl trivial
+  have e1 : (evalCallArgs ir args).1 = w 0 := rfl
+  have e3 : (evalCallArgs ir args).2.2.1 = w 2 := rfl
+  have e4 : (evalCallArgs ir args).2.2.2.1 = w 3 := rfl
+  rcases hMem with rfl | rfl | rfl
+  · obtain ⟨n, le, ok⟩ := upTo_bound (v := v 2)
+      (check := fun n => cellSpan spHi (v 0) n && (n == 0 || spillAboveFrames (v 0))) hOk (models 2)
+    rw [Bool.and_eq_true] at ok
+    simp only [CompileProofs.solanaSyscallSem] at hSys
+    obtain ⟨s', hR, rfl⟩ := unit_some hSys
+    exact memcpy_away _ _ _ _ _ _ (e3 ▸ le) (e1 ▸ above_frames (models 0) ok.1 ok.2 ha) hR
+  · obtain ⟨n, le, ok⟩ := upTo_bound (v := v 2)
+      (check := fun n => cellSpan spHi (v 0) n && (n == 0 || spillAboveFrames (v 0))) hOk (models 2)
+    rw [Bool.and_eq_true] at ok
+    simp only [CompileProofs.solanaSyscallSem] at hSys
+    obtain ⟨s', hR, rfl⟩ := unit_some hSys
+    exact memset_away _ _ _ _ _ _ (e3 ▸ le) (e1 ▸ above_frames (models 0) ok.1 ok.2 ha) hR
+  · have ok := Bool.and_eq_true _ _ |>.mp (show (cellSpan spHi (v 3) 4 && spillAboveFrames (v 3)) = true from hOk)
+    simp only [CompileProofs.solanaSyscallSem] at hSys
+    obtain ⟨s', hR, rfl⟩ := unit_some hSys
+    exact memcmp_away _ _ _ _ _ _ _ (e4 ▸ above_frames (models 3) ok.1 ((Bool.or_eq_true _ _).mpr (.inr ok.2)) ha) hR
 
 /-- The bound of `checkAllocBound` at a reached `alloc`, with the floor the gate asks for, is what the transfer of the
 `alloc` assumes. -/

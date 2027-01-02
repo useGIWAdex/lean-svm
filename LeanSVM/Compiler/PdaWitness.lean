@@ -1,6 +1,7 @@
 /-
-  LeanSVM.Compiler.PdaWitness (`lean-svm#173`): what `sol_create_program_address` and
-  `sol_try_find_program_address` read and write lies in this block's stack buffer or in the input.
+  LeanSVM.Compiler.PdaWitness (`lean-svm#173`): what `sol_create_program_address`,
+  `sol_try_find_program_address`, `sol_memcpy_`, `sol_memset_` and `sol_memcmp_` read and write lies in this block's
+  stack buffer or in the input.
 
   `checkPdaArgs` is a decidable scan, one block at a time, in every function. Inside a block it follows the last
   `alloc`: registers that hold `buffer + k` or a small number, and the 8-byte words stored in the buffer. A pointer
@@ -146,18 +147,47 @@ def checkCall (room : VReg → Nat) (known : VReg → Option Nat) (F : Facts) (f
 def isPdaSym (sym : String) : Bool :=
   sym == "sol_create_program_address" || sym == "sol_try_find_program_address"
 
+/-- The three memory calls. -/
+def isMemSym (sym : String) : Bool :=
+  sym == "sol_memcpy_" || sym == "sol_memset_" || sym == "sol_memcmp_"
+
+/-- The calls whose arguments this scan follows. -/
+def isFollowed (sym : String) : Bool := isPdaSym sym || isMemSym sym
+
+/-- `n` bytes from the register `r` lie in the buffer or in the input. -/
+def Facts.clearReg (F : Facts) (room : VReg → Nat) (r : Option VReg) (n : Nat) : Bool :=
+  match r with
+  | some r => F.clear room (F.val r) n
+  | none => false
+
+/-- The arguments of a memory call: the length is a known number, and every span lies in the buffer or in the
+input. -/
+def checkMemCall (room : VReg → Nat) (known : VReg → Option Nat) (F : Facts) (sym : String)
+    (args : Array VReg) : Bool :=
+  match args[2]?.bind (fun r => (F.val r).number known) with
+  | some n =>
+    F.clearReg room args[0]? n &&
+      (if sym == "sol_memset_" then true
+      else if sym == "sol_memcpy_" then F.clearReg room args[1]? n
+      else F.clearReg room args[1]? n && F.clearReg room args[3]? 4)
+  | none => false
+
+def checkFollowed (room : VReg → Nat) (known : VReg → Option Nat) (F : Facts) (sym : String)
+    (args : Array VReg) : Bool :=
+  if isPdaSym sym then checkCall room known F (sym == "sol_try_find_program_address") args
+  else checkMemCall room known F sym args
+
 def checkStmts (room : HostCall → VReg → Nat) (known : HostCall → VReg → Option Nat) : Facts → List Stmt → Bool
   | _, [] => true
   | F, s :: rest =>
     let ok := match s with
       | .syscall dst sym args =>
-        if isPdaSym sym then
-          checkCall (room (dst, sym, args)) (known (dst, sym, args)) F (sym == "sol_try_find_program_address") args
+        if isFollowed sym then checkFollowed (room (dst, sym, args)) (known (dst, sym, args)) F sym args
         else true
       | _ => true
     ok && checkStmts room known (step F s) rest
 
-/-- Every program-address call of every function passes, from the empty facts at the start of its block. `sites`
+/-- Every followed call of every function passes, from the empty facts at the start of its block. `sites`
 is what the spill check knows at those calls. -/
 def checkPdaArgs (sites : List (HostCall × SpillEnv)) (p : Program) : Bool :=
   (p.entry :: p.helpers.toList).all fun f =>
@@ -510,9 +540,8 @@ private theorem reach_inv {p : Program} {ec : FuncCert} {hs : List FuncCert} {x 
 
 private theorem check_at {room : HostCall → VReg → Nat} {known : HostCall → VReg → Option Nat} {F : Facts}
     {dst : Option VReg} {sym : String} {args : Array VReg} {ss : List Stmt}
-    (h : checkStmts room known F (.syscall dst sym args :: ss) = true) (hs : isPdaSym sym = true) :
-    checkCall (room (dst, sym, args)) (known (dst, sym, args)) F (sym == "sol_try_find_program_address") args
-      = true := by
+    (h : checkStmts room known F (.syscall dst sym args :: ss) = true) (hs : isFollowed sym = true) :
+    checkFollowed (room (dst, sym, args)) (known (dst, sym, args)) F sym args = true := by
   simp only [checkStmts, Bool.and_eq_true, hs, ite_true] at h
   exact h.1
 
@@ -646,6 +675,72 @@ private theorem seeds_eq {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState
       simp only [decodeSignerSeedGroup, rp, rn, mp, mn, next, tail, hNum, same]
     next => cases h0
 
+/-- What a memory call needs of the run, from the facts at the call. -/
+private theorem safe_of_memCall {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState} {priv D active : Ptr → Prop}
+    {sym : String} {args : Array VReg} {env : Host} {machMem : Memory} {room : VReg → Nat}
+    {known : VReg → Option Nat} (hF : floor ≤ ACC_MEM_LO.toNat) (hPriv : ∀ a, priv a → Apart floor a)
+    (hRoom : RoomHolds room ir) (hConst : ConstHolds known ir)
+    (h : Ok floor base F ir) (hs : isMemSym sym = true) (hc : checkMemCall room known F sym args = true)
+    (hA : ∀ a, active a → D a) (hD : ∀ a, D a → priv a) :
+    SyscallArgsSafe D active priv sym (evalCallArgs ir args) env ir.mem machMem := by
+  have span : ∀ (i n : Nat), F.clearReg room args[i]? n = true →
+      (if h : i < args.size then ir.vregs args[i] else 0).toNat + n ≤ 2 ^ 64 ∧
+        ∀ k < n, ¬ priv ((if h : i < args.size then ir.vregs args[i] else 0) + UInt64.ofNat k) := by
+    intro i n hv
+    unfold Facts.clearReg at hv
+    split at hv
+    next r hr =>
+      obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hr
+      rw [dite_eq_left hlt, ok_val h args[i]]
+      exact clear_bytes hF hPriv hRoom h hv
+    next => cases hv
+  have apart : ∀ (w : UInt64) (n : Nat), w.toNat + n ≤ 2 ^ 64 ∧ (∀ k < n, ¬ priv (w + UInt64.ofNat k)) →
+      BufferSeparated w n active := by
+    intro w n ⟨le, away⟩ a inside bad
+    have lo := inside.1
+    have hi := inside.2
+    have e : w + UInt64.ofNat (a.toNat - w.toNat) = a := by
+      have := a.toNat_lt
+      apply UInt64.toNat_inj.mp
+      rw [UInt64.toNat_add, UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show a.toNat - w.toNat < 2 ^ 64 by omega),
+        Nat.mod_eq_of_lt (by omega)]
+      omega
+    exact away (a.toNat - w.toNat) (by omega) (e.symm ▸ hD a (hA a bad))
+  have visible : ∀ (w : UInt64) (n : Nat), w.toNat + n ≤ 2 ^ 64 ∧ (∀ k < n, ¬ priv (w + UInt64.ofNat k)) →
+      BytesVisible D w n := fun w n s => bytesVisible_of_bounds s.1 fun i hi bad => s.2 i hi (hD _ bad)
+  unfold checkMemCall at hc
+  split at hc
+  next n hlen =>
+    obtain ⟨r, hr, hnum⟩ := Option.bind_eq_some_iff.mp hlen
+    obtain ⟨hlt, rfl⟩ := Array.getElem?_eq_some_iff.mp hr
+    have bounded : (F.val args[2]).bounded = true := by
+      unfold Facts.val
+      cases hl : F.regs.lookup args[2] with
+      | none => rfl
+      | some v => exact (h.regs _ v (mem_of_lookup hl)).1
+    have number := number_sound (base := base) hConst bounded hnum
+    have len : (evalCallArgs ir args).2.2.1.toNat = n := by
+      change (if h : 2 < args.size then ir.vregs args[2] else 0).toNat = n
+      rw [dite_eq_left hlt, ok_val h args[2], number.1, number.2]
+    rw [Bool.and_eq_true] at hc
+    obtain ⟨h0, rest⟩ := hc
+    have s0 := span 0 n h0
+    simp only [isMemSym, Bool.or_eq_true, beq_iff_eq] at hs
+    rcases hs with (rfl | rfl) | rfl
+    · have s1 := span 1 n rest
+      intro _ _
+      rw [len]
+      exact ⟨visible _ n s1, s0.1, apart _ n s0⟩
+    · rintro a bad ⟨j, hj, rfl⟩
+      rw [len] at hj
+      exact s0.2 j hj (hD _ (hA _ bad))
+    · have both := (Bool.and_eq_true _ _).mp
+        (show (F.clearReg room args[1]? n && F.clearReg room args[3]? 4) = true from rest)
+      intro _
+      rw [len]
+      exact ⟨visible _ n s0, visible _ n (span 1 n both.1), apart _ 4 (span 3 4 both.2)⟩
+  next => cases hc
+
 /-- What a call of the two needs of the run, from the facts at the call. -/
 private theorem safe_of_call {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState} {priv D active : Ptr → Prop}
     {sym : String} {args : Array VReg} {env : Host} {machMem : Memory} {room : VReg → Nat}
@@ -726,33 +821,47 @@ private theorem safe_of_call {base : UInt64} {floor : Nat} {F : Facts} {ir : IRS
     obtain ⟨_, away⟩ := inBuf 4 1 hBump
     exact away _ ⟨Nat.le_refl _, Nat.lt_succ_self _⟩ bad
 
-/-- A program that passes `checkPdaArgs` gives the runtime, at each program-address call that a run reaches, what
-the call's contract asks: the same seeds in both memories, a visible program id, and the results away from the
-spill slots. `hRoom` is what the spill check knows at this call. -/
+private theorem safe_of_followed {base : UInt64} {floor : Nat} {F : Facts} {ir : IRState} {priv D active : Ptr → Prop}
+    {sym : String} {args : Array VReg} {env : Host} {machMem : Memory} {room : VReg → Nat}
+    {known : VReg → Option Nat} (hF : floor ≤ ACC_MEM_LO.toNat) (hPriv : ∀ a, priv a → Apart floor a)
+    (hRoom : RoomHolds room ir) (hConst : ConstHolds known ir)
+    (h : Ok floor base F ir) (hs : isFollowed sym = true) (hc : checkFollowed room known F sym args = true)
+    (hA : ∀ a, active a → D a) (hD : ∀ a, D a → priv a) (agree : MemAgreeOutside D ir.mem machMem) :
+    SyscallArgsSafe D active priv sym (evalCallArgs ir args) env ir.mem machMem := by
+  unfold checkFollowed at hc
+  split at hc
+  next pda => exact safe_of_call hF hPriv hRoom hConst h pda hc hA hD agree
+  next pda =>
+    exact safe_of_memCall hF hPriv hRoom hConst h (((Bool.or_eq_true _ _).mp hs).resolve_left pda) hc hA hD
+
+/-- A program that passes `checkPdaArgs` gives the runtime, at each followed call that a run reaches, what the call's
+contract asks. A program-address call sees the same seeds in both memories and a visible program id, a memory call
+reads visible bytes, and the results stay away from `active`, such as the spill slots. `hRoom` is what the spill check
+knows at this call. -/
 theorem pdaArgs_safe {p : Program} {ec : FuncCert} {hs : List FuncCert} {x : Input} {floor : Nat}
-    {sites : List (HostCall × SpillEnv)} {priv D D0 : Ptr → Prop} {f fc d saved dst sym args ss ir env machMem}
+    {sites : List (HostCall × SpillEnv)} {priv D D0 active : Ptr → Prop} {f fc d saved dst sym args ss ir env machMem}
     (hC : checkPdaArgs sites p = true) (hF : floor ≤ ACC_MEM_LO.toNat)
     (hA : AllocInside p ec hs x floor) (hPriv : ∀ a, priv a → Apart floor a)
     (hr : ReachD p ec hs x f fc d saved D0 (.stmts (.syscall dst sym args :: ss)) ir env)
     (hRoom : ∀ r, 0 < siteRoom sites (dst, sym, args) r →
       ACC_MEM_LO.toNat ≤ (ir.vregs r).toNat ∧ (ir.vregs r).toNat + siteRoom sites (dst, sym, args) r ≤ 2 ^ 64)
     (hConst : ∀ r n, siteConst sites (dst, sym, args) r = some n → (ir.vregs r).toNat = n)
-    (hSym : isPdaSym sym = true)
-    (hActive : ∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → D a) (hD : ∀ a, D a → priv a)
+    (hSym : isFollowed sym = true)
+    (hActive : ∀ a, active a → D a) (hD : ∀ a, D a → priv a)
     (agree : MemAgreeOutside D ir.mem machMem) :
-    SyscallArgsSafe D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv sym (evalCallArgs ir args) env
+    SyscallArgsSafe D active priv sym (evalCallArgs ir args) env
       ir.mem machMem := by
   obtain ⟨hf, b, hb, pre, hEq, base, hOk⟩ := reach_inv hA hr
   have hChk : checkStmts (siteRoom sites) (siteConst sites) ⟨[], [], 0⟩ b.stmts.toList = true := by
     unfold checkPdaArgs at hC
     exact List.all_eq_true.mp (List.all_eq_true.mp hC f hf) b hb
   rw [hEq] at hChk
-  exact safe_of_call hF hPriv hRoom hConst hOk hSym (check_at (checkStmts_append _ _ _ hChk) hSym) hActive hD agree
+  exact safe_of_followed hF hPriv hRoom hConst hOk hSym (check_at (checkStmts_append _ _ _ hChk) hSym) hActive hD agree
 
 /-- The spill check of a program with `alloc` gives what `pdaArgs_safe` needs of the run. -/
 theorem pdaArgs_safe_of_spill {fcert : FrameLayoutCert} {scert : SpillProgCert} {p : Program} {ec : FuncCert}
     {hs : List FuncCert} {x : Input} (walk? : Option SpillWalkSpec) (hWalk : walk?.isSome = scert.useAccWalk)
-    (hC : checkPdaArgs (spillSites fcert ec hs x.initStackSp.toNat scert p isPdaSym) p = true)
+    (hC : checkPdaArgs (spillSites fcert ec hs x.initStackSp.toNat scert p isFollowed) p = true)
     (hLay : checkFrameLayout fcert p = true) (hCert : checkCertFrames fcert ec hs = true)
     (hSpLo : STACK_MEM_LO.toNat + fcert.maxFrameBytes ≤ x.initStackSp.toNat)
     (hSpHi : x.initStackSp.toNat + 4096 * fcert.maxDepth ≤ STACK_MEM_HI.toNat)
@@ -762,14 +871,14 @@ theorem pdaArgs_safe_of_spill {fcert : FrameLayoutCert} {scert : SpillProgCert} 
       (initFuncIRState p.entry [x.ptr] x.initMem x.initStackSp x.rodataBase p.rodata) walk?)
     (hZero : scert.allocLo.isSome = true → loadBytes x.initMem stackCell .b8 = 0)
     (hAlloc : scert.allocLo.isSome = true)
-    {priv D D0 : Ptr → Prop} {f fc d saved dst sym args ss ir env machMem}
+    {priv D D0 active : Ptr → Prop} {f fc d saved dst sym args ss ir env machMem}
     (hr : ReachD p ec hs x f fc d saved D0 (.stmts (.syscall dst sym args :: ss)) ir env)
-    (hSym : isPdaSym sym = true)
-    (hActive : ∀ a, ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved a → D a)
+    (hSym : isFollowed sym = true)
+    (hActive : ∀ a, active a → D a)
     (hD : ∀ a, D a → priv a)
     (hPriv : ∀ a, priv a → x.privateRegion a ∨ stackCell.toNat ≤ a.toNat ∧ a.toNat < ACC_MEM_LO.toNat)
     (agree : MemAgreeOutside D ir.mem machMem) :
-    SyscallArgsSafe D (ProgramEndToEnd.ActiveAndSaved fc ir.stackPtr saved) priv sym
+    SyscallArgsSafe D active priv sym
       (evalCallArgs ir args) env ir.mem machMem := by
   obtain ⟨top, below, inside⟩ := reach_alloc_inside walk? hWalk hLay hCert hSpLo hSpHi hProg hPrivEq hInit hZero
     hAlloc

@@ -54,8 +54,7 @@ structure RawCellCheck (target : Program) where
     (sbpfInitStackSp.toNat : Int) spill norm = true
   hParams : norm.entry.params = #[entryParam]
   hEnv : spill.entry.summary.calleeEntry = { entries := [(entryParam, .inputPtr 0 0)] }
-  /-- Only host calls that read no memory: the logs of numbers, the clock and the rent. Where the last two write,
-  `hSpill` has checked. -/
+  /-- The host calls are of the supported list. Where the clock and the rent write, `hSpill` has checked. -/
   hHost : checkHostSafeAlloc frame (noSpill norm.entry) (norm.helpers.toList.map noSpill)
     (sbpfInitStackSp.toNat : Int) spill norm = true
   hArity : checkArity norm = true
@@ -288,19 +287,74 @@ private theorem call_twin {sym : String} (allowed : sym ∈ staticHostSyscalls)
           rw [ite_eq_right c, ite_eq_right d]
           exact congrArg (fun md => some ((0 : UInt64), _, md)) (meta_ h)
 
-private theorem host_twin {sym : String} (allowed : sym ∈ staticHostSyscalls ++ pdaSyscalls)
+/-- What a followed call needs of two memories to give the same result: a program-address call reads the same seeds and
+program id, a memory call reads nothing and writes nothing in `D`, where the memories differ. -/
+private def SameSeen (D : UInt64 → Prop) (sym : String) (args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64)
+    (env : SvmMeta) (m1 m2 : UInt64 → UInt8) : Prop :=
+  (PdaWitness.isPdaSym sym = true → SameReads args env m1 m2) ∧
+  (PdaWitness.isMemSym sym = true → MemAgreeOutside D m1 m2 ∧ SyscallArgsSafe D D D sym args env m1 m2)
+
+/-- The contract of a memory call names no memory. -/
+private theorem mem_args_any {sym : String} (isMem : PdaWitness.isMemSym sym = true) {D : UInt64 → Prop}
+    {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {env : SvmMeta} {m1 m2 n1 n2 : UInt64 → UInt8}
+    (safe : SyscallArgsSafe D D D sym args env m1 m2) : SyscallArgsSafe D D D sym args env n1 n2 := by
+  simp only [PdaWitness.isMemSym, Bool.or_eq_true, beq_iff_eq] at isMem
+  rcases isMem with (rfl | rfl) | rfl
+  all_goals exact safe
+
+private theorem SameSeen.symm {D : UInt64 → Prop} {sym : String}
+    {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {env : SvmMeta} {m1 m2 : UInt64 → UInt8} (h : SameSeen D sym args env m1 m2) : SameSeen D sym args env m2 m1 := by
+  refine ⟨fun pda passes => ⟨(h.1 pda passes).1.symm, (h.1 pda passes).2.symm⟩, fun isMem => ?_⟩
+  obtain ⟨agree, safe⟩ := h.2 isMem
+  exact ⟨fun a ha => (agree a ha).symm, mem_args_any isMem safe⟩
+
+/-- A memory call run on two memories that differ only where it neither reads nor writes. -/
+private theorem mem_twin {sym : String} (isMem : PdaWitness.isMemSym sym = true)
     {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {m1 m2 : UInt64 → UInt8} {env env' : SvmMeta} {rv : UInt64}
-    {mem1 : UInt64 → UInt8} (reads : PdaWitness.isPdaSym sym = true → SameReads args env m1 m2)
+    {mem1 : UInt64 → UInt8} {D : UInt64 → Prop} (agree : MemAgreeOutside D m1 m2)
+    (safe : SyscallArgsSafe D D D sym args env m1 m2)
     (run : solanaSyscallSem.call sym args m1 env = some (rv, mem1, env')) :
     ∃ mem2, solanaSyscallSem.call sym args m2 env = some (rv, mem2, env') ∧
       ∀ a, mem1 a = mem2 a ∨ (mem1 a = m1 a ∧ mem2 a = m2 a) := by
+  have framed : ∀ (n1 n2 : UInt64 → UInt8) rv mem' env', MemAgreeOutside D n1 n2 →
+      SpillFrame D D (fun m => solanaSyscallSem.call sym args m env) n1 n2 rv mem' env' := by
+    intro n1 n2 rv mem' env' near
+    simp only [PdaWitness.isMemSym, Bool.or_eq_true, beq_iff_eq] at isMem
+    rcases isMem with (rfl | rfl) | rfl
+    · exact memcpy_spillFrame D D args env n1 n2 rv mem' env' near safe
+    · exact memset_spillFrame D D args.1 args.2.1 args.2.2.1 args.2.2.2.1 args.2.2.2.2 env n1 n2 rv mem' env' near safe
+    · exact memcmp_spillFrame D D args env n1 n2 rv mem' env' near safe
+  have there := framed m1 m2 rv mem1 env' agree
+  obtain ⟨mem2, run2⟩ := there.1 run
+  have kept2 := there.2 run mem2 run2
+  have kept1 := (framed m2 m1 rv mem2 env' fun a ha => (agree a ha).symm).2 run2 mem1 run
+  refine ⟨mem2, run2, fun a => ?_⟩
+  by_cases ha : D a
+  · exact .inr ⟨kept1.2 a ha, kept2.2 a ha⟩
+  · exact .inl (kept2.1 a ha)
+
+private theorem host_twin {sym : String} (allowed : sym ∈ staticHostSyscalls ++ pdaSyscalls ++ memSyscalls)
+    {args : UInt64 × UInt64 × UInt64 × UInt64 × UInt64} {m1 m2 : UInt64 → UInt8} {env env' : SvmMeta} {rv : UInt64}
+    {mem1 : UInt64 → UInt8} {D : UInt64 → Prop}
+    (reads : PdaWitness.isFollowed sym = true → SameSeen D sym args env m1 m2)
+    (run : solanaSyscallSem.call sym args m1 env = some (rv, mem1, env')) :
+    ∃ mem2, solanaSyscallSem.call sym args m2 env = some (rv, mem2, env') ∧
+      ∀ a, mem1 a = mem2 a ∨ (mem1 a = m1 a ∧ mem2 a = m2 a) := by
+  rcases List.mem_append.1 allowed with allowed | isMem
+  rotate_left
+  · have isMem : PdaWitness.isMemSym sym = true := by
+      simp only [memSyscalls, List.mem_cons, List.not_mem_nil, or_false] at isMem
+      rcases isMem with rfl | rfl | rfl
+      all_goals rfl
+    obtain ⟨agree, safe⟩ := (reads (by rw [PdaWitness.isFollowed, isMem, Bool.or_true])).2 isMem
+    exact mem_twin isMem agree safe run
   rcases List.mem_append.1 allowed with static | pda
   · exact call_twin static run
   have pda : PdaWitness.isPdaSym sym = true := by
     simp only [pdaSyscalls, List.mem_cons, List.not_mem_nil, or_false] at pda
     rcases pda with rfl | rfl
     all_goals rfl
-  exact pda_twin pda (reads pda) run
+  exact pda_twin pda ((reads (by rw [PdaWitness.isFollowed, pda, Bool.true_or])).1 pda) run
 
 /-! ## From the rewrite to the raw program -/
 
@@ -562,15 +616,15 @@ private theorem Tracked.of_reach {first c : IRCursor} (start : Tracked p ec hs x
 
 /-- No statement but `alloc`, and no syscall, touches the cell, at any cursor of the run. -/
 private theorem cellClean_of_admissible (allocates : p.allocates = true)
-    (host : hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ ["sol_invoke_signed_c"]) p = true)
+    (host : hasOnlySyscallsIn (staticHostSyscalls ++ pdaSyscalls ++ memSyscalls ++ ["sol_invoke_signed_c"]) p = true)
     (cpi : CellCalls p x)
     (kept : ∀ f fc d saved D ss (st : IRState) (env : Host),
       ReachD p ec hs x f fc d saved D (.stmts ss) st env → RuntimeHostHandlers.HostHandlersPreserved x.hostState env)
     (calls : ∀ f fc d saved D sym dst args rest (st : IRState) (env : Host),
       ReachD p ec hs x f fc d saved D (.stmts (.syscall dst sym args :: rest)) st env →
       (∀ a, ActiveAndSaved fc st.stackPtr saved a → x.privateRegion a) →
-      PdaWitness.isPdaSym sym = true → ∀ m, MemAgreeOutside (CellByte p.allocates) st.mem m →
-      SameReads (evalCallArgs st args) env st.mem m)
+      PdaWitness.isFollowed sym = true → ∀ m, MemAgreeOutside (CellByte p.allocates) st.mem m →
+      SameSeen (CellByte p.allocates) sym (evalCallArgs st args) env st.mem m)
     (headers : ∀ f fc d saved D dst args rest (st : IRState) (env : Host),
       ReachD p ec hs x f fc d saved D (.stmts (.syscall dst "sol_invoke_signed_c" args :: rest)) st env →
       CallHeaderOff p.allocates (evalCallArgs st args) ∧
@@ -670,10 +724,9 @@ private theorem cellClean_of_admissible (allocates : p.allocates = true)
     fun h => isCall (List.mem_singleton.1 h)
   have dirty := ReachD.dirty_subset_private (fun _ _ _ _ _ _ _ r => (admissible.frame _ _ _ _ _ _ _ r).2.2.2.2.2.1)
     reach
-  obtain ⟨mem'', run', same⟩ := host_twin allowed (m2 := c.st.mem) (fun pda passes =>
-    have reads := calls _ _ _ _ _ _ _ _ _ _ _ reach (fun a h => dirty a (active a h)) pda mem
-      (fun a ha => agree a ha) passes
-    ⟨reads.1.symm, reads.2.symm⟩) run
+  obtain ⟨mem'', run', same⟩ := host_twin allowed (m2 := c.st.mem) (fun pda =>
+    (calls _ _ _ _ _ _ _ _ _ _ _ reach (fun a h => dirty a (active a h)) pda mem
+      (fun a ha => agree a ha)).symm) run
   refine ⟨mem'', run', fun a ha => ?_, fun a ha => ?_⟩
   · rcases same a with e | ⟨old, new⟩
     · exact e.symm
@@ -804,26 +857,25 @@ theorem cellClean_of_check {target optProg : Program} (k : RawCellCheck target) 
       ReachD k.norm (noSpill k.norm.entry) (k.norm.helpers.toList.map noSpill) xr f fc d saved D
         (.stmts (.syscall dst sym args :: rest)) st env →
       (∀ a, ActiveAndSaved fc st.stackPtr saved a → xr.privateRegion a) →
-      PdaWitness.isPdaSym sym = true → ∀ m, MemAgreeOutside (CellByte k.norm.allocates) st.mem m →
-      SameReads (evalCallArgs st args) env st.mem m := by
-    intro f fc d saved D sym dst args rest st env reach inPrivate pda m agree passes
+      PdaWitness.isFollowed sym = true → ∀ m, MemAgreeOutside (CellByte k.norm.allocates) st.mem m →
+      SameSeen (CellByte k.norm.allocates) sym (evalCallArgs st args) env st.mem m := by
+    intro f fc d saved D sym dst args rest st env reach inPrivate followed m agree
     obtain ⟨walk?, hWalk, hInit⟩ := exists_initSpill (p := k.norm) (scert := k.spill) (x := xr) k.hParams k.hEnv
       valid ptr memory
     have checks : PdaWitness.checkPdaArgs (spillSites k.frame (noSpill k.norm.entry)
-        (k.norm.helpers.toList.map noSpill) xr.initStackSp.toNat k.spill k.norm PdaWitness.isPdaSym) k.norm = true := by
+        (k.norm.helpers.toList.map noSpill) xr.initStackSp.toNat k.spill k.norm PdaWitness.isFollowed) k.norm = true := by
       rw [spEq]
       refine (Bool.or_eq_true _ _ |>.mp host.2).resolve_left fun static => ?_
       have mem := syscall_sym_mem_of_hasOnlySyscallsIn static (reach_to_irReach reach.toReach)
-      simp only [PdaWitness.isPdaSym, Bool.or_eq_true, beq_iff_eq] at pda
-      rcases pda with rfl | rfl
-      · simp [staticHostSyscalls] at mem
-      · simp [staticHostSyscalls] at mem
-    have noneActive : ∀ a, ¬ ActiveAndSaved fc st.stackPtr saved a := fun a h => empty a (inPrivate a h)
+      simp only [staticHostSyscalls, List.mem_cons, List.not_mem_nil, or_false] at mem
+      rcases mem with rfl | rfl | rfl | rfl
+      all_goals exact absurd followed (by decide)
     have safe := PdaWitness.pdaArgs_safe_of_spill (x := xr) walk? hWalk checks k.hLayout k.hFrames lo hi
       (spEq ▸ k.hSpill) rfl hInit (fun _ => zero) (checkSpillProgFrame_allocLo k.hSpill k.hAllocates)
-      (priv := CellByte k.norm.allocates) (D := CellByte k.norm.allocates) (machMem := m) (env := env) reach pda
-      (fun a ha => absurd ha (noneActive a)) (fun _ h => h)
+      (priv := CellByte k.norm.allocates) (D := CellByte k.norm.allocates) (active := CellByte k.norm.allocates)
+      (machMem := m) (env := env) reach followed (fun _ h => h) (fun _ h => h)
       (fun a h => .inr ⟨h.2.1, Nat.lt_trans h.2.2 (by decide)⟩) agree
+    refine ⟨fun pda passes => ?_, fun _ => ⟨agree, safe⟩⟩
     simp only [PdaWitness.isPdaSym, Bool.or_eq_true, beq_iff_eq] at pda
     have pair : decodeSignerSeedGroup st.mem (evalCallArgs st args).1 (evalCallArgs st args).2.1.toNat =
           decodeSignerSeedGroup m (evalCallArgs st args).1 (evalCallArgs st args).2.1.toNat ∧

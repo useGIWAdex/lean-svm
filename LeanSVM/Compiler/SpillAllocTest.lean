@@ -148,8 +148,8 @@ def writes : List (String × Array VReg × Array VReg) :=
 /-- `sol_memcpy_` and `sol_memcmp_` reading over the cell, each writing inside the buffer. This check accepts them: it
 looks at what a host call writes, not at what it reads (`syscallKeepsCell`). The program does see the cell, whose
 content differs between SolanaM and sBPF, and what covers that is elsewhere: `LowerStackCell.CellClean`, a premise of
-the `--certify` theorems, is false for such a program, and the kernel-proof path, which discharges it, refuses both
-calls in a program that allocates (`CellCheck.checkHostSafeAlloc`). -/
+the `--certify` theorems, is false for such a program, and the kernel-proof path, which discharges it, refuses every
+source that it cannot place in a buffer or in the input (`PdaWitness.checkMemCall` in `checkHostSafeAlloc`). -/
 def cellReads : List (String × Array VReg) :=
   [("sol_memcpy_", #[1, 2, 3]),
    ("sol_memcmp_", #[2, 1, 3, 1]),

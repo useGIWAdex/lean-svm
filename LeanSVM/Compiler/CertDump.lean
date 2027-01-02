@@ -1497,7 +1497,8 @@ def renderCursorCertParts (modName targetMod entryDecl : String) (res : Certifie
           (norm.helpers.toList.map CellCheck.noSpill) sp cellSpill norm do
       throw ("renderCursorCertModule: a program with a stack allocation may call log, clock, rent and the " ++
         "program-address " ++
-        "calls only, and these with seeds and results in one block's buffer or the input")
+        "and memory calls only, and these with seeds, sources and results in one block's buffer or the input, and " ++
+        "memory calls with a constant length")
   unless RuntimeFrameSafety.checkFrameLayout layout res.optProg do
     throw "renderCursorCertModule: synthesized FrameLayoutCert failed checkFrameLayout"
   unless RuntimeFrameSafety.checkCertFrames layout res.entryCert res.helperCerts do
