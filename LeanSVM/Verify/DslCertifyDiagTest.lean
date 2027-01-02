@@ -3,11 +3,13 @@ import LeanSVM.Math
 import LeanSVM.Verify.DslEvent
 
 /-!
-Certifier diagnostics for two source shapes (lean-svm#190).
+Certifier diagnostics for three source shapes (lean-svm#190).
 
 * A hand-written `match` on `Fin 3` as cursor selector keeps an impossible branch and is refused with
   `reachable .unreach`; the same program with `slot3` certifies.
 * A `Scalar.ite` returning a pair followed by more steps certifies (lean-svm#244).
+* An `SvmState` read twice out of a pair (`p.2`) from an `if`, from `StateM` or from a generic helper is refused, and
+  read once it certifies (lean-svm#339).
 -/
 
 open LeanSVM LeanSVM.Input LeanSVM.Math
@@ -75,6 +77,72 @@ def pairFromIteEntry (input : Ptr) : SolanaM Unit := do
   let (x, y) ← unroll_handler [mint] (mint a b c).run
   log64 x y 0 0 0
 
+def take (acc : AccountView) (n : UInt64) : SolanaM Unit := do
+  let held ← loadU64 (AccountView.dataPtr acc) 0
+  storeU64 (AccountView.dataPtr acc) 0 (held - n)
+  SolanaM.require (n <= held) 7
+
+/-- The amount and the state to continue from: a zero amount is replaced by the next word. -/
+@[inline] def amountOr (ix : Ptr) (n : UInt64) (s : SvmState) : UInt64 × SvmState :=
+  if n == 0 then
+    match loadU64 ix 8 s with
+    | .ok k s => (k, s)
+    | .err _ s => (n, s)
+  else (n, s)
+
+/-- Goes back to the state before `take` when `take` fails. In sBPF its store stays. -/
+def stateTwiceEntry (input : Ptr) : SolanaM Unit := do
+  let (acc, ix, _) ← parse1 input
+  let n ← loadU64 ix.ptr 0
+  fun s =>
+    let p := amountOr ix.ptr n s
+    match take acc p.1 p.2 with
+    | .ok _ s => .ok () s
+    | .err _ _ => .ok () p.2
+
+/-- The twin of `stateTwiceEntry` that passes the error on. -/
+def stateOnceEntry (input : Ptr) : SolanaM Unit := do
+  let (acc, ix, _) ← parse1 input
+  let n ← loadU64 ix.ptr 0
+  fun s =>
+    let p := amountOr ix.ptr n s
+    match take acc p.1 p.2 with
+    | .ok _ s => .ok () s
+    | .err e s => .err e s
+
+def visit (acc : AccountView) : StateM SvmState Unit := fun s =>
+  match storeU64 (AccountView.dataPtr acc) 8 1 s with
+  | .ok _ s => ((), s)
+  | .err _ s => ((), s)
+
+/-- The state comes out of `StateM`, with no branch before it. -/
+def stateMTwiceEntry (input : Ptr) : SolanaM Unit := do
+  let (acc, ix, _) ← parse1 input
+  let n ← loadU64 ix.ptr 0
+  fun s =>
+    let visited := ((visit acc).run s).2
+    match take acc n visited with
+    | .ok _ s => .ok () s
+    | .err _ _ => .ok () visited
+
+/-- The twin of `stateMTwiceEntry` that passes the error on. -/
+def stateMOnceEntry (input : Ptr) : SolanaM Unit := do
+  let (acc, ix, _) ← parse1 input
+  let n ← loadU64 ix.ptr 0
+  fun s => take acc n ((visit acc).run s).2
+
+@[noinline] def keep {α : Type} (x : α) : α × α := (x, x)
+
+/-- A generic helper hands the state back twice. -/
+def keptEntry (input : Ptr) : SolanaM Unit := do
+  let (acc, ix, _) ← parse1 input
+  let n ← loadU64 ix.ptr 0
+  fun s =>
+    let p := keep s
+    match take acc n p.1 with
+    | .ok _ s => .ok () s
+    | .err _ _ => .ok () p.2
+
 private def certifyError? (env : Lean.Environment) (nm : Lean.Name) : Option String :=
   match LeanSVM.Compiler.compileEntrypointCertifiedStrict env nm with
   | .ok _ => none
@@ -86,8 +154,14 @@ private def certifyError? (env : Lean.Environment) (nm : Lean.Name) : Option Str
     throwError "slotSelEntry must certify: {err}"
   if let some err := certifyError? env ``pairFromIteEntry then
     throwError "pairFromIteEntry must certify: {err}"
+  for nm in [``stateOnceEntry, ``stateMOnceEntry] do
+    if let some err := certifyError? env nm then
+      throwError "{nm} must certify: {err}"
   for (nm, expected) in [(``finSelEntry, "reachable .unreach"),
-      (``finSelEntry, "use slotN or a named position type")] do
+      (``finSelEntry, "use slotN or a named position type"),
+      (``stateTwiceEntry, "reuses an SvmState value more than once"),
+      (``stateMTwiceEntry, "reuses an SvmState value more than once"),
+      (``keptEntry, "reuses an SvmState value more than once")] do
     let some err := certifyError? env nm | throwError "{nm} now certifies; update this test"
     if (err.splitOn expected).length < 2 then
       throwError "{nm}: expected '{expected}' in: {err}"

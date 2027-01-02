@@ -697,7 +697,7 @@ private def letValSvmUses (env : Environment) (dType : Expr) (v : LetValue .pure
   | .fvar fid args =>
     args.foldl (fun m a => match a with | .fvar f => add m f | _ => m) (add {} fid)
   | .proj _ _ f =>
-    if svmFVars.contains f && typeContainsSvmState env dType then
+    if svmFVars.contains f && (dType.consumeMData.isConstOf `lcAny || typeContainsSvmState env dType) then
       let c := canon f
       ({} : Std.HashMap FVarId Nat).insert c 1
     else {}
@@ -709,10 +709,69 @@ private def sumSvmMaps (a b : Std.HashMap FVarId Nat) : Std.HashMap FVarId Nat :
 private def maxSvmMaps (a b : Std.HashMap FVarId Nat) : Std.HashMap FVarId Nat :=
   b.fold (fun m k v => m.insert k (max (m.getD k 0) v)) a
 
+/-- `types` with the variables that the head of `code` binds. -/
+def addBinderTypes (types : Std.HashMap FVarId Expr) : Code .pure → Std.HashMap FVarId Expr
+  | .let d _ => types.insert d.fvarId d.type
+  | .jp d _ => d.params.foldl (fun m p => m.insert p.fvarId p.type) types
+  | .cases cs => cs.alts.foldl (fun m a => match a with
+      | .alt _ params _ _ => params.foldl (fun m p => m.insert p.fvarId p.type) m
+      | _ => m) types
+  | _ => types
+
+/-- The type of argument `idx` at each `jmp jp` in `code`, where it is known. -/
+partial def jumpArgTypes (jp : FVarId) (idx : Nat) (types : Std.HashMap FVarId Expr)
+    (code : Code .pure) : List (Option Expr) :=
+  let types := addBinderTypes types code
+  match code with
+  | .let _ k => jumpArgTypes jp idx types k
+  | .fun d k => jumpArgTypes jp idx types d.value ++ jumpArgTypes jp idx types k
+  | .jp d k => jumpArgTypes jp idx types d.value ++ jumpArgTypes jp idx types k
+  | .jmp f args => if f == jp then [match args[idx]? with | some (.fvar a) => types[a]? | _ => none] else []
+  | .cases cs => cs.alts.toList.flatMap fun a => jumpArgTypes jp idx types a.getCode
+  | _ => []
+
+/-- The type that every jump passes, if they all pass the same one. -/
+def sharedType : List (Option Expr) → Option Expr
+  | some t :: rest => if rest.all (· == some t) then some t else none
+  | _ => none
+
+/-- The type of parameter `idx` of join point `jp`, whose jumps are in `k`. Lean gives the fields that it adds to a
+join point (of a pair from `Scalar.ite`) the type `lcAny`; the type then comes from what every jump passes. -/
+def joinParamType (jp : FVarId) (idx : Nat) (types : Std.HashMap FVarId Expr) (k : Code .pure)
+    (declared : Expr) : Expr :=
+  if declared.consumeMData.isConstOf `lcAny then
+    (sharedType (jumpArgTypes jp idx types k)).getD declared
+  else declared
+
+private def isUnknownType (ty : Expr) : Bool :=
+  ty.consumeMData.isConstOf `lcAny
+
+/-- The type of field `idx` of constructor `ctor` in a value of type `ty`. Lean can give a field that it takes out of
+a generic type the type `lcAny`, as in `Prod.mk fst snd` of a `UInt64 × SvmState`; the type then comes from the
+arguments of `ty`. -/
+def fieldType (env : Environment) (ty? : Option Expr) (ctor : Name) (idx : Nat) (declared : Expr) : Expr :=
+  if !isUnknownType declared then declared
+  else match ty?, env.find? ctor with
+    | some ty, some (.ctorInfo ci) =>
+      let args := ty.consumeMData.getAppArgs
+      if args.size < ci.numParams then declared
+      else
+        let rec field (n : Nat) : Expr → Expr
+          | .forallE _ dom body _ => match n with
+            | 0 => if dom.hasLooseBVars then declared else dom
+            | n + 1 => field n body
+          | _ => declared
+        field idx ((args.extract 0 ci.numParams).foldl (fun t a => match t with
+          | .forallE _ _ body _ => body.instantiate1 a
+          | t => t) ci.type)
+    | _, _ => declared
+
 private partial def svmStateUseCounts (env : Environment) (c : Code .pure)
     (svmFVars : Std.HashSet FVarId)
     (jpUses : Std.HashMap FVarId (Std.HashMap FVarId Nat))
+    (types : Std.HashMap FVarId Expr)
     (owner : Std.HashMap FVarId FVarId := {}) : Std.HashMap FVarId Nat :=
+  let types := addBinderTypes types c
   let canon (f : FVarId) : FVarId := owner.getD f f
   let addArg (m : Std.HashMap FVarId Nat) (a : Arg .pure) : Std.HashMap FVarId Nat :=
     match a with
@@ -724,46 +783,60 @@ private partial def svmStateUseCounts (env : Environment) (c : Code .pure)
     | _ => m
   match c with
   | .let d k =>
-    let dU := letValSvmUses env d.type d.value svmFVars owner
+    let ty := match d.value with
+      | .proj s i f => match env.find? s with
+        | some (.inductInfo ii) => fieldType env types[f]? (ii.ctors.headD .anonymous) i d.type
+        | _ => d.type
+      | _ => d.type
+    let types := types.insert d.fvarId ty
+    let dU := letValSvmUses env ty d.value svmFVars owner
     let svmFVars' :=
-      if !dU.isEmpty || typeContainsSvmState env d.type then svmFVars.insert d.fvarId else svmFVars
-    sumSvmMaps dU (svmStateUseCounts env k svmFVars' jpUses owner)
+      if !dU.isEmpty || typeContainsSvmState env ty then svmFVars.insert d.fvarId else svmFVars
+    sumSvmMaps dU (svmStateUseCounts env k svmFVars' jpUses types owner)
   | .fun d k _ =>
     let fnSvm := d.params.foldl (init := svmFVars) fun s p =>
       if typeContainsSvmState env p.type then s.insert p.fvarId else s
-    sumSvmMaps (svmStateUseCounts env d.value fnSvm jpUses owner)
-      (svmStateUseCounts env k svmFVars jpUses owner)
+    sumSvmMaps (svmStateUseCounts env d.value fnSvm jpUses types owner)
+      (svmStateUseCounts env k svmFVars jpUses types owner)
   | .jp d k =>
-    let jpSvm := d.params.foldl (init := svmFVars) fun s p =>
-      if typeContainsSvmState env p.type then s.insert p.fvarId else s
-    let u := svmStateUseCounts env d.value jpSvm jpUses owner
+    -- A parameter whose type stays unknown counts as one that holds the state (lean-svm#339).
+    let (jpSvm, jpTypes, _) := d.params.foldl (init := (svmFVars, types, 0)) fun (s, m, idx) p =>
+      let ty := joinParamType d.fvarId idx types k p.type
+      (if isUnknownType ty || typeContainsSvmState env ty then s.insert p.fvarId else s,
+        m.insert p.fvarId ty, idx + 1)
+    let u := svmStateUseCounts env d.value jpSvm jpUses jpTypes owner
     let paramIds := d.params.map (·.fvarId)
     let stripped := u.fold (fun m f n => if paramIds.contains f then m else m.insert f n) {}
     let paramReuse := u.fold (fun r f n => r || (paramIds.contains f && n > 1)) false
     let stripped' := if paramReuse then
       paramIds.foldl (fun m f => if u.getD f 0 > 1 then m.insert f (u.getD f 0) else m) stripped
       else stripped
-    maxSvmMaps stripped' (svmStateUseCounts env k svmFVars (jpUses.insert d.fvarId stripped) owner)
+    maxSvmMaps stripped' (svmStateUseCounts env k svmFVars (jpUses.insert d.fvarId stripped) types owner)
   | .jmp j args =>
     sumSvmMaps (args.foldl addArg {}) (jpUses.getD j {})
   | .cases cs =>
     let discrCanon := canon cs.discr
     cs.alts.foldl (init := ({} : Std.HashMap FVarId Nat)) fun acc a =>
       let bc := match a with
-        | .alt _ params body _ =>
-          let sv := params.foldl (init := svmFVars) fun s p =>
-            if typeContainsSvmState env p.type then s.insert p.fvarId else s
-          let pCount := params.foldl (fun n p => n + typeSvmStateCount env p.type) 0
+        | .alt ctor params body _ =>
+          -- A field whose type stays unknown counts as the state when the value holds it.
+          let tracked := svmFVars.contains cs.discr
+          let (fields, _) := params.foldl (init := (([] : List (FVarId × Expr × Nat)), 0)) fun (l, idx) p =>
+            let ty := fieldType env types[cs.discr]? ctor idx p.type
+            let n := if isUnknownType ty && tracked then 1 else typeSvmStateCount env ty
+            ((p.fvarId, ty, n) :: l, idx + 1)
+          let held := fields.filter (·.2.2 > 0)
+          let sv := held.foldl (fun s (f, _) => s.insert f) svmFVars
+          let types' := fields.foldl (fun m (f, ty, _) => m.insert f ty) types
+          let pCount : Nat := fields.foldl (fun n (_, _, c) => n + c) 0
           let owner' :=
-            if pCount == 1 && svmFVars.contains cs.discr then
-              params.foldl (init := owner) fun om p =>
-                if typeContainsSvmState env p.type then om.insert p.fvarId discrCanon else om
+            if pCount == 1 && tracked then held.foldl (fun om (f, _) => om.insert f discrCanon) owner
             else owner
-          let bodyU := svmStateUseCounts env body sv jpUses owner'
+          let bodyU := svmStateUseCounts env body sv jpUses types' owner'
           if pCount > 1 then bodyU.insert discrCanon 2
           else bodyU
-        | .default body => svmStateUseCounts env body svmFVars jpUses owner
-        | .ctorAlt _ body _ => svmStateUseCounts env body svmFVars jpUses owner
+        | .default body => svmStateUseCounts env body svmFVars jpUses types owner
+        | .ctorAlt _ body _ => svmStateUseCounts env body svmFVars jpUses types owner
       maxSvmMaps acc bc
   | .return fid =>
     if svmFVars.contains fid then
@@ -777,7 +850,8 @@ private def hasSvmStateReuse (env : Environment) (params : Array (Param .pure))
   let svmFVars : Std.HashSet FVarId :=
     params.foldl (init := {}) fun s p =>
       if typeContainsSvmState env p.type then s.insert p.fvarId else s
-  (svmStateUseCounts env body svmFVars {}).fold (fun r _ n => r || n > 1) false
+  let types := params.foldl (fun m p => m.insert p.fvarId p.type) {}
+  (svmStateUseCounts env body svmFVars {} types).fold (fun r _ n => r || n > 1) false
 
 private def countSvmStateParams (env : Environment) (params : Array (Param .pure)) : Nat :=
   params.foldl (fun acc p => acc + typeSvmStateCount env p.type) 0
@@ -941,32 +1015,6 @@ partial def computeLayout? (env : Environment) (ty : Expr)
                     some (.taggedSum allCtors maxPay)
           | _ => none
       | _ => none
-
-/-- `types` with the variables that the head of `code` binds. -/
-def addBinderTypes (types : Std.HashMap FVarId Expr) : Code .pure → Std.HashMap FVarId Expr
-  | .let d _ => types.insert d.fvarId d.type
-  | .jp d _ => d.params.foldl (fun m p => m.insert p.fvarId p.type) types
-  | .cases cs => cs.alts.foldl (fun m a => match a with
-      | .alt _ params _ _ => params.foldl (fun m p => m.insert p.fvarId p.type) m
-      | _ => m) types
-  | _ => types
-
-/-- The type of argument `idx` at each `jmp jp` in `code`, where it is known. -/
-partial def jumpArgTypes (jp : FVarId) (idx : Nat) (types : Std.HashMap FVarId Expr)
-    (code : Code .pure) : List (Option Expr) :=
-  let types := addBinderTypes types code
-  match code with
-  | .let _ k => jumpArgTypes jp idx types k
-  | .fun d k => jumpArgTypes jp idx types d.value ++ jumpArgTypes jp idx types k
-  | .jp d k => jumpArgTypes jp idx types d.value ++ jumpArgTypes jp idx types k
-  | .jmp f args => if f == jp then [match args[idx]? with | some (.fvar a) => types[a]? | _ => none] else []
-  | .cases cs => cs.alts.toList.flatMap fun a => jumpArgTypes jp idx types a.getCode
-  | _ => []
-
-/-- The type that every jump passes, if they all pass the same one. -/
-def sharedType : List (Option Expr) → Option Expr
-  | some t :: rest => if rest.all (· == some t) then some t else none
-  | _ => none
 
 /-- Require a valid multi-register `ValLayout` at a register boundary, or fail loudly at compile time. -/
 private def requireLayout (env : Environment) (ty : Expr) (what : String) : LowerM ValLayout :=
@@ -7289,12 +7337,8 @@ partial def lowerCode
     let mut jpEnv := envMap
     let known := (← get).fvarTypes
     for p in jpDecl.params do
-      -- Lean gives the fields that it adds to a join point (of a pair from `Scalar.ite`) the type
-      -- `lcAny`. The layout then comes from the type that every jump passes; each jump checks it.
-      let ty :=
-        if p.type.consumeMData.isConstOf `lcAny then
-          (sharedType (jumpArgTypes jpDecl.fvarId pLayouts.size known k)).getD p.type
-        else p.type
+      -- Each jump checks the layout that comes from this type.
+      let ty := joinParamType jpDecl.fvarId pLayouts.size known k p.type
       let layout ←
         if isErasedType ty || ty.isSort then pure ValLayout.erased
         else requireLayout env ty s!"join point '{jpDecl.binderName}' parameter '{p.binderName}'"
